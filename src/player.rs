@@ -1,0 +1,481 @@
+use crate::models::{Device, PlaybackState, Track};
+use crate::settings::AudioQuality;
+use librespot::core::{
+    authentication::Credentials, cache::Cache, config::SessionConfig, session::Session,
+    SpotifyUri,
+};
+use librespot::oauth::OAuthClientBuilder;
+use librespot::playback::{
+    audio_backend,
+    config::{AudioFormat, Bitrate, PlayerConfig},
+    mixer::{softmixer::SoftMixer, Mixer, MixerConfig},
+    player::{Player, PlayerEvent},
+};
+use rand::Rng;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+use tokio::runtime::Handle;
+use tokio::sync::mpsc::UnboundedSender;
+
+#[derive(Clone)]
+struct InternalState {
+    queue: Vec<Track>,
+    current_index: usize,
+    history: Vec<usize>,
+    forward_history: Vec<usize>,
+    is_playing: bool,
+    progress_ms: u64,
+    last_tick: Instant,
+    shuffle: bool,
+    autoplay: bool,
+    repeat_state: String, // "off" | "context" | "track"
+    volume_percent: u32,
+}
+
+impl Default for InternalState {
+    fn default() -> Self {
+        Self {
+            queue: Vec::new(),
+            current_index: 0,
+            history: Vec::new(),
+            forward_history: Vec::new(),
+            is_playing: false,
+            progress_ms: 0,
+            last_tick: Instant::now(),
+            shuffle: false,
+            autoplay: true,
+            repeat_state: "off".to_string(),
+            volume_percent: 70,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct LocalPlayer {
+    player: Arc<Player>,
+    mixer: SoftMixer,
+    state: Arc<Mutex<InternalState>>,
+}
+
+fn librespot_cache_dir() -> PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("spotirust")
+        .join("librespot_cache")
+}
+
+impl LocalPlayer {
+    pub async fn connect(
+        rt: Handle,
+        quality: AudioQuality,
+        normalisation: bool,
+        autoplay: bool,
+        autoplay_tx: UnboundedSender<Track>,
+    ) -> Result<Self, String> {
+        let session_config = SessionConfig::default();
+        let cache_dir = librespot_cache_dir();
+        let files_dir = cache_dir.join("files");
+
+        let cache = Cache::new(Some(&cache_dir), Some(&cache_dir), Some(&files_dir), None)
+            .map_err(|e| format!("Error creando caché de audio: {e}"))?;
+
+        let credentials = if let Some(cached) = cache.credentials() {
+            cached
+        } else {
+            let client_id = session_config.client_id.clone();
+            let token = tokio::task::spawn_blocking(move || -> Result<String, String> {
+                let oauth_client = OAuthClientBuilder::new(
+                    &client_id,
+                    "http://127.0.0.1:8898/login",
+                    vec!["streaming"],
+                )
+                .open_in_browser()
+                .build()
+                .map_err(|e| format!("Error configurando OAuth de audio: {e}"))?;
+
+                let t = oauth_client
+                    .get_access_token()
+                    .map_err(|e| format!("Error autorizando audio nativo: {e}"))?;
+                Ok(t.access_token)
+            })
+            .await
+            .map_err(|e| format!("Error interno OAuth de audio: {e}"))??;
+
+            Credentials::with_access_token(token)
+        };
+
+        let session = Session::new(session_config, Some(cache));
+        session
+            .connect(credentials, true)
+            .await
+            .map_err(|e| format!("Error conectando motor de audio librespot: {e}"))?;
+
+        let mixer = SoftMixer::open(MixerConfig::default())
+            .map_err(|e| format!("Error iniciando mezclador de audio: {e}"))?;
+        let initial_vol = (70u32 * 65535 / 100) as u16;
+        mixer.set_volume(initial_vol);
+
+        let backend = audio_backend::find(None)
+            .ok_or_else(|| "No se encontró backend de audio en el sistema".to_string())?;
+        let audio_format = AudioFormat::default();
+
+        let mut player_config = PlayerConfig::default();
+        player_config.bitrate = match quality {
+            AudioQuality::Low96 => Bitrate::Bitrate96,
+            AudioQuality::Normal160 => Bitrate::Bitrate160,
+            AudioQuality::High320 => Bitrate::Bitrate320,
+        };
+        player_config.normalisation = normalisation;
+
+        let player = Player::new(
+            player_config,
+            session,
+            mixer.get_soft_volume(),
+            move || backend(None, audio_format),
+        );
+
+        let mut init_state = InternalState::default();
+        init_state.autoplay = autoplay;
+        let state = Arc::new(Mutex::new(init_state));
+        let mut event_rx = player.get_player_event_channel();
+        let state_clone = Arc::clone(&state);
+        let player_clone = Arc::clone(&player);
+
+        rt.spawn(async move {
+            while let Some(event) = event_rx.recv().await {
+                match event {
+                    PlayerEvent::Playing { position_ms, .. } => {
+                        if let Ok(mut st) = state_clone.lock() {
+                            st.is_playing = true;
+                            st.progress_ms = position_ms as u64;
+                            st.last_tick = Instant::now();
+                        }
+                    }
+                    PlayerEvent::Paused { position_ms, .. } => {
+                        if let Ok(mut st) = state_clone.lock() {
+                            st.is_playing = false;
+                            st.progress_ms = position_ms as u64;
+                            st.last_tick = Instant::now();
+                        }
+                    }
+                    PlayerEvent::Stopped { .. } | PlayerEvent::Unavailable { .. } => {
+                        if let Ok(mut st) = state_clone.lock() {
+                            st.is_playing = false;
+                        }
+                    }
+                    PlayerEvent::Seeked { position_ms, .. }
+                    | PlayerEvent::PositionCorrection { position_ms, .. }
+                    | PlayerEvent::PositionChanged { position_ms, .. } => {
+                        if let Ok(mut st) = state_clone.lock() {
+                            st.progress_ms = position_ms as u64;
+                            st.last_tick = Instant::now();
+                        }
+                    }
+                    PlayerEvent::EndOfTrack { .. } => {
+                        let (next_uri, finished_for_autoplay) = {
+                            let mut st = state_clone.lock().unwrap();
+                            let next = advance_index(&mut st);
+                            let seed = if next.is_none() && st.autoplay {
+                                st.queue.get(st.current_index).cloned()
+                            } else {
+                                None
+                            };
+                            (next, seed)
+                        };
+                        if let Some(uri_str) = next_uri {
+                            if let Ok(uri) = SpotifyUri::from_uri(&uri_str) {
+                                player_clone.load(uri, true, 0);
+                            }
+                        } else {
+                            if let Ok(mut st) = state_clone.lock() {
+                                st.is_playing = false;
+                                st.progress_ms = 0;
+                            }
+                            if let Some(seed_track) = finished_for_autoplay {
+                                let _ = autoplay_tx.send(seed_track);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        Ok(Self {
+            player,
+            mixer,
+            state,
+        })
+    }
+
+    pub fn play_tracks(&self, tracks: Vec<Track>, start_index: usize) -> Result<(), String> {
+        if tracks.is_empty() {
+            return Err("No hay canciones para reproducir.".to_string());
+        }
+        let idx = start_index.min(tracks.len() - 1);
+        let uri_str = tracks[idx].uri.clone();
+        let uri = SpotifyUri::from_uri(&uri_str)
+            .map_err(|e| format!("URI de canción inválida ({uri_str}): {e}"))?;
+
+        {
+            let mut st = self.state.lock().unwrap();
+            st.queue = tracks;
+            st.current_index = idx;
+            st.history.clear();
+            st.forward_history.clear();
+            st.progress_ms = 0;
+            st.last_tick = Instant::now();
+            st.is_playing = false;
+        }
+
+        self.player.load(uri, true, 0);
+        Ok(())
+    }
+
+    pub fn pause(&self) {
+        self.player.pause();
+        if let Ok(mut st) = self.state.lock() {
+            sync_elapsed(&mut st);
+            st.is_playing = false;
+        }
+    }
+
+    pub fn resume(&self) {
+        self.player.play();
+        if let Ok(mut st) = self.state.lock() {
+            st.is_playing = true;
+            st.last_tick = Instant::now();
+        }
+    }
+
+    pub fn next(&self) -> Result<(), String> {
+        let uri_str = {
+            let mut st = self.state.lock().unwrap();
+            if st.queue.is_empty() {
+                return Err("No hay cola de reproducción.".to_string());
+            }
+            let prev_idx = st.current_index;
+            st.history.push(prev_idx);
+            if st.history.len() > 200 {
+                st.history.remove(0);
+            }
+            if let Some(fwd_idx) = st.forward_history.pop().filter(|&i| i < st.queue.len()) {
+                st.current_index = fwd_idx;
+            } else if st.shuffle && st.queue.len() > 1 {
+                let mut next_idx = rand::thread_rng().gen_range(0..st.queue.len());
+                if next_idx == prev_idx {
+                    next_idx = (next_idx + 1) % st.queue.len();
+                }
+                st.current_index = next_idx;
+            } else {
+                st.current_index = (st.current_index + 1) % st.queue.len();
+            }
+            st.progress_ms = 0;
+            st.last_tick = Instant::now();
+            st.is_playing = false;
+            st.queue[st.current_index].uri.clone()
+        };
+        let uri = SpotifyUri::from_uri(&uri_str).map_err(|e| e.to_string())?;
+        self.player.load(uri, true, 0);
+        Ok(())
+    }
+
+    pub fn prev(&self) -> Result<(), String> {
+        let uri_str = {
+            let mut st = self.state.lock().unwrap();
+            if st.queue.is_empty() {
+                return Err("No hay cola de reproducción.".to_string());
+            }
+            sync_elapsed(&mut st);
+            if st.progress_ms > 3500 {
+                st.progress_ms = 0;
+            } else if let Some(prev_idx) = st.history.pop() {
+                if prev_idx < st.queue.len() {
+                    let curr = st.current_index;
+                    st.forward_history.push(curr);
+                    if st.forward_history.len() > 200 {
+                        st.forward_history.remove(0);
+                    }
+                    st.current_index = prev_idx;
+                }
+            } else {
+                let curr = st.current_index;
+                st.forward_history.push(curr);
+                if st.current_index == 0 {
+                    st.current_index = st.queue.len() - 1;
+                } else {
+                    st.current_index -= 1;
+                }
+            }
+            st.progress_ms = 0;
+            st.last_tick = Instant::now();
+            st.is_playing = false;
+            st.queue[st.current_index].uri.clone()
+        };
+        let uri = SpotifyUri::from_uri(&uri_str).map_err(|e| e.to_string())?;
+        self.player.load(uri, true, 0);
+        Ok(())
+    }
+
+    pub fn seek(&self, position_ms: u64) {
+        self.player.seek(position_ms as u32);
+        if let Ok(mut st) = self.state.lock() {
+            st.progress_ms = position_ms;
+            st.last_tick = Instant::now();
+        }
+    }
+
+    pub fn set_volume(&self, volume_percent: u32) {
+        let pct = volume_percent.min(100);
+        let raw = (pct * 65535 / 100) as u16;
+        self.mixer.set_volume(raw);
+        if let Ok(mut st) = self.state.lock() {
+            st.volume_percent = pct;
+        }
+    }
+
+    pub fn set_shuffle(&self, shuffle: bool) {
+        if let Ok(mut st) = self.state.lock() {
+            st.shuffle = shuffle;
+        }
+    }
+
+    pub fn is_shuffle(&self) -> bool {
+        self.state.lock().map(|st| st.shuffle).unwrap_or(false)
+    }
+
+    pub fn extend_queue(&self, tracks: Vec<Track>) {
+        if let Ok(mut st) = self.state.lock() {
+            st.queue.extend(tracks);
+        }
+    }
+
+    pub fn set_autoplay(&self, enabled: bool) {
+        if let Ok(mut st) = self.state.lock() {
+            st.autoplay = enabled;
+        }
+    }
+
+    pub fn append_and_play(&self, tracks: Vec<Track>) -> Result<(), String> {
+        if tracks.is_empty() {
+            return Ok(());
+        }
+        let first_uri = tracks[0].uri.clone();
+        let uri = SpotifyUri::from_uri(&first_uri)
+            .map_err(|e| format!("URI inválida ({first_uri}): {e}"))?;
+        {
+            let mut st = self.state.lock().unwrap();
+            let new_idx = st.queue.len();
+            if !st.queue.is_empty() {
+                let prev = st.current_index;
+                st.history.push(prev);
+            }
+            st.queue.extend(tracks);
+            st.current_index = new_idx;
+            st.progress_ms = 0;
+            st.last_tick = Instant::now();
+            st.is_playing = false;
+        }
+        self.player.load(uri, true, 0);
+        Ok(())
+    }
+
+    pub fn set_repeat(&self, state: &str) {
+        if let Ok(mut st) = self.state.lock() {
+            st.repeat_state = state.to_string();
+        }
+    }
+
+    pub fn add_to_queue(&self, track: Track) {
+        if let Ok(mut st) = self.state.lock() {
+            if st.queue.is_empty() {
+                st.queue.push(track);
+            } else {
+                let insert_at = (st.current_index + 1).min(st.queue.len());
+                st.queue.insert(insert_at, track);
+            }
+        }
+    }
+
+    pub fn get_queue(&self) -> (Option<Track>, Vec<Track>) {
+        let st = self.state.lock().unwrap();
+        let current = st.queue.get(st.current_index).cloned();
+        let upcoming = if st.current_index + 1 < st.queue.len() {
+            st.queue[st.current_index + 1..].to_vec()
+        } else {
+            Vec::new()
+        };
+        (current, upcoming)
+    }
+
+    pub fn playback_state(&self) -> PlaybackState {
+        let mut st = self.state.lock().unwrap();
+        sync_elapsed(&mut st);
+        let item = st.queue.get(st.current_index).cloned();
+        PlaybackState {
+            device: Some(Device {
+                id: Some("local_spotirust".to_string()),
+                is_active: true,
+                is_private_session: Some(false),
+                is_restricted: Some(false),
+                name: "SpotiRust (Este PC)".to_string(),
+                device_type: "Computer".to_string(),
+                volume_percent: Some(st.volume_percent),
+            }),
+            shuffle_state: st.shuffle,
+            repeat_state: st.repeat_state.clone(),
+            is_playing: st.is_playing,
+            progress_ms: Some(st.progress_ms),
+            item,
+        }
+    }
+}
+
+fn sync_elapsed(st: &mut InternalState) {
+    if st.is_playing {
+        let elapsed = st.last_tick.elapsed().as_millis() as u64;
+        let max_dur = st
+            .queue
+            .get(st.current_index)
+            .map(|t| t.duration_ms)
+            .unwrap_or(u64::MAX);
+        st.progress_ms = st.progress_ms.saturating_add(elapsed).min(max_dur);
+    }
+    st.last_tick = Instant::now();
+}
+
+fn advance_index(st: &mut InternalState) -> Option<String> {
+    if st.queue.is_empty() {
+        return None;
+    }
+    if st.repeat_state == "track" {
+        st.progress_ms = 0;
+        st.last_tick = Instant::now();
+        return Some(st.queue[st.current_index].uri.clone());
+    }
+    let prev_idx = st.current_index;
+    if let Some(fwd_idx) = st.forward_history.pop().filter(|&i| i < st.queue.len()) {
+        st.current_index = fwd_idx;
+    } else if st.shuffle && st.queue.len() > 1 {
+        let mut next_idx = rand::thread_rng().gen_range(0..st.queue.len());
+        if next_idx == prev_idx {
+            next_idx = (next_idx + 1) % st.queue.len();
+        }
+        st.current_index = next_idx;
+    } else if st.current_index + 1 < st.queue.len() {
+        st.current_index += 1;
+    } else if st.repeat_state == "context" {
+        st.current_index = 0;
+    } else {
+        return None;
+    }
+    st.history.push(prev_idx);
+    if st.history.len() > 200 {
+        st.history.remove(0);
+    }
+    st.progress_ms = 0;
+    st.last_tick = Instant::now();
+    st.is_playing = false;
+    Some(st.queue[st.current_index].uri.clone())
+}

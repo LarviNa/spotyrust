@@ -1,0 +1,110 @@
+name: Build Windows & macOS
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release (Windows)
+        run: cargo build --release
+      - name: Package Windows zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target\release\spotirust.exe dist\spotirust.exe
+          Compress-Archive -Path dist\spotirust.exe -DestinationPath spotirust-windows-x86_64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: spotirust-windows-x86_64
+          path: spotirust-windows-x86_64.zip
+
+  build-macos:
+    strategy:
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            artifact: spotirust-macos-arm64
+          - target: x86_64-apple-darwin
+            artifact: spotirust-macos-x86_64
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release (macOS)
+        run: cargo build --release --target ${{ matrix.target }}
+      - name: Package SpotiRust.app
+        run: |
+          APP="SpotiRust.app"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          cp "target/${{ matrix.target }}/release/spotirust" "$APP/Contents/MacOS/spotirust"
+          chmod +x "$APP/Contents/MacOS/spotirust"
+
+          # Generate AppIcon.icns from icon_64.png
+          mkdir -p icon.iconset
+          sips -z 16 16     assets/icon_64.png --out icon.iconset/icon_16x16.png
+          sips -z 32 32     assets/icon_64.png --out icon.iconset/icon_16x16@2x.png
+          sips -z 32 32     assets/icon_64.png --out icon.iconset/icon_32x32.png
+          sips -z 64 64     assets/icon_64.png --out icon.iconset/icon_32x32@2x.png
+          sips -z 128 128   assets/icon_64.png --out icon.iconset/icon_128x128.png
+          sips -z 256 256   assets/icon_64.png --out icon.iconset/icon_256x256.png
+          iconutil -c icns icon.iconset -o "$APP/Contents/Resources/AppIcon.icns"
+
+          cat > "$APP/Contents/Info.plist" << 'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key>
+            <string>SpotiRust</string>
+            <key>CFBundleDisplayName</key>
+            <string>SpotiRust</string>
+            <key>CFBundleIdentifier</key>
+            <string>com.larvina.spotirust</string>
+            <key>CFBundleVersion</key>
+            <string>0.1.0</string>
+            <key>CFBundleShortVersionString</key>
+            <string>0.1.0</string>
+            <key>CFBundleExecutable</key>
+            <string>spotirust</string>
+            <key>CFBundleIconFile</key>
+            <string>AppIcon</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+
+          zip -r "${{ matrix.artifact }}.zip" "$APP"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.artifact }}.zip
+
+  release:
+    needs: [build-windows, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*.zip
