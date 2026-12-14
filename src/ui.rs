@@ -662,10 +662,25 @@ impl SpotiRustApp {
         let Some(client) = self.client.clone() else {
             return;
         };
+        let lp = self.local_player.clone();
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         self.rt.spawn(async move {
-            match client.get_playlist_tracks(&playlist_id).await {
+            let web_res = client.get_playlist_tracks(&playlist_id).await;
+            let final_res = match web_res {
+                Ok(tracks) => Ok(tracks),
+                Err(web_err) => {
+                    if let Some(player) = lp {
+                        player
+                            .get_playlist_tracks(&playlist_id)
+                            .await
+                            .map_err(|_| web_err)
+                    } else {
+                        Err(web_err)
+                    }
+                }
+            };
+            match final_res {
                 Ok(tracks) => {
                     let _ = tx.send(AppMessage::PlaylistTracksLoaded {
                         playlist_id,
@@ -1651,7 +1666,7 @@ impl eframe::App for SpotiRustApp {
                             ui.horizontal(|ui| {
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(msg).color(pal.text_primary).size(13.0),
+                                        RichText::new(msg).color(Color32::WHITE).size(13.0),
                                     )
                                     .wrap(),
                                 );
@@ -2883,12 +2898,16 @@ impl SpotiRustApp {
                         let is_active = active_idx == Some(idx);
                         let is_past = active_idx.map(|a| idx < a).unwrap_or(false);
 
+                        let active_green = match self.settings.theme {
+                            ThemeMode::Dark => SPOTIFY_GREEN,
+                            ThemeMode::Light => Color32::from_rgb(20, 148, 66),
+                        };
                         let (text_col, font_size) = if is_active {
-                            (SPOTIFY_GREEN, 20.0)
+                            (active_green, 20.0)
                         } else if is_past {
-                            (Color32::from_rgb(115, 115, 115), 16.0)
+                            (pal.text_secondary, 16.0)
                         } else {
-                            (Color32::from_rgb(215, 215, 215), 16.5)
+                            (pal.text_primary, 16.5)
                         };
 
                         let display_text = if line.text.is_empty() { "♪" } else { &line.text };
@@ -3149,9 +3168,9 @@ impl SpotiRustApp {
             .map(|p| p.repeat_state.clone())
             .unwrap_or_else(|| "off".to_string());
 
-        // Ensure slider rail is clearly visible on dark player bar
-        ui.style_mut().visuals.widgets.inactive.bg_fill = Color32::from_rgb(72, 72, 72);
-        ui.style_mut().visuals.widgets.hovered.bg_fill = Color32::from_rgb(95, 95, 95);
+        // Ensure slider rail is clearly visible on both Dark and Light player bar
+        ui.style_mut().visuals.widgets.inactive.bg_fill = pal.slider_rail;
+        ui.style_mut().visuals.widgets.hovered.bg_fill = pal.bg_hover;
         ui.style_mut().visuals.selection.bg_fill = SPOTIFY_GREEN;
 
         let bar_rect = ui.available_rect_before_wrap();
@@ -3301,7 +3320,10 @@ impl SpotiRustApp {
 
                         let play_label = if is_playing { "⏸" } else { "▶" };
                         let play_btn = egui::Button::new(
-                            RichText::new(play_label).size(17.0).strong().color(BG_BLACK),
+                            RichText::new(play_label)
+                                .size(17.0)
+                                .strong()
+                                .color(pal.bg_main),
                         )
                         .fill(pal.text_primary)
                         .rounding(Rounding::same(18.0))
@@ -3581,7 +3603,13 @@ fn configure_theme(ctx: &egui::Context, mode: ThemeMode) {
     let pal = Palette::from_theme(mode);
     let mut visuals = match mode {
         ThemeMode::Dark => egui::Visuals::dark(),
-        ThemeMode::Light => egui::Visuals::light(),
+        ThemeMode::Light => {
+            let mut v = egui::Visuals::light();
+            v.extreme_bg_color = Color32::from_rgb(236, 238, 242);
+            v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(200, 205, 214));
+            v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(160, 168, 180));
+            v
+        }
     };
     visuals.window_fill = pal.bg_main;
     visuals.panel_fill = pal.bg_main;

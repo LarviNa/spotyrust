@@ -1,9 +1,10 @@
-use crate::models::{Device, PlaybackState, Track};
+use crate::models::{AlbumSimple, ArtistSimple, Device, PlaybackState, SpotifyImage, Track};
 use crate::settings::AudioQuality;
 use librespot::core::{
     authentication::Credentials, cache::Cache, config::SessionConfig, session::Session,
     SpotifyUri,
 };
+use librespot::metadata::{Metadata, Playlist as LibrespotPlaylist, Track as LibrespotTrack};
 use librespot::oauth::OAuthClientBuilder;
 use librespot::playback::{
     audio_backend,
@@ -53,6 +54,7 @@ impl Default for InternalState {
 
 #[derive(Clone)]
 pub struct LocalPlayer {
+    session: Session,
     player: Arc<Player>,
     mixer: SoftMixer,
     state: Arc<Mutex<InternalState>>,
@@ -130,7 +132,7 @@ impl LocalPlayer {
 
         let player = Player::new(
             player_config,
-            session,
+            session.clone(),
             mixer.get_soft_volume(),
             move || backend(None, audio_format),
         );
@@ -203,10 +205,45 @@ impl LocalPlayer {
         });
 
         Ok(Self {
+            session,
             player,
             mixer,
             state,
         })
+    }
+
+    pub async fn get_playlist_tracks(&self, playlist_id: &str) -> Result<Vec<Track>, String> {
+        let uri_str = format!("spotify:playlist:{playlist_id}");
+        let plist_uri = SpotifyUri::from_uri(&uri_str)
+            .map_err(|e| format!("URI de playlist inválida: {e}"))?;
+
+        let plist = LibrespotPlaylist::get(&self.session, &plist_uri)
+            .await
+            .map_err(|e| format!("Error obteniendo playlist por librespot: {e}"))?;
+
+        let track_uris: Vec<SpotifyUri> = plist.tracks().cloned().take(500).collect();
+        let mut results: Vec<Option<Track>> = vec![None; track_uris.len()];
+
+        // Fetch track metadata concurrently in chunks of 16
+        for (chunk_idx, chunk) in track_uris.chunks(16).enumerate() {
+            let mut set = tokio::task::JoinSet::new();
+            for (local_i, t_uri) in chunk.iter().enumerate() {
+                let sess = self.session.clone();
+                let uri = t_uri.clone();
+                let global_i = chunk_idx * 16 + local_i;
+                set.spawn(async move {
+                    let meta = LibrespotTrack::get(&sess, &uri).await.ok()?;
+                    Some((global_i, convert_librespot_track(meta)))
+                });
+            }
+            while let Some(res) = set.join_next().await {
+                if let Ok(Some((idx, tr))) = res {
+                    results[idx] = Some(tr);
+                }
+            }
+        }
+
+        Ok(results.into_iter().flatten().collect())
     }
 
     pub fn play_tracks(&self, tracks: Vec<Track>, start_index: usize) -> Result<(), String> {
@@ -478,4 +515,64 @@ fn advance_index(st: &mut InternalState) -> Option<String> {
     st.last_tick = Instant::now();
     st.is_playing = false;
     Some(st.queue[st.current_index].uri.clone())
+}
+
+fn convert_librespot_track(t: LibrespotTrack) -> Track {
+    let uri = t.id.to_uri().unwrap_or_default();
+    let id = uri.rsplit(':').next().map(|s| s.to_string());
+
+    let artists: Vec<ArtistSimple> = t
+        .artists
+        .iter()
+        .map(|a| {
+            let a_uri = a.id.to_uri().ok();
+            let a_id = a_uri
+                .as_deref()
+                .and_then(|u| u.rsplit(':').next())
+                .map(|s| s.to_string());
+            ArtistSimple {
+                id: a_id,
+                name: a.name.clone(),
+                uri: a_uri,
+            }
+        })
+        .collect();
+
+    let album_uri = t.album.id.to_uri().ok();
+    let album_id = album_uri
+        .as_deref()
+        .and_then(|u| u.rsplit(':').next())
+        .map(|s| s.to_string());
+
+    let images: Vec<SpotifyImage> = t
+        .album
+        .covers
+        .iter()
+        .chain(t.album.cover_group.iter())
+        .map(|img| SpotifyImage {
+            url: format!("https://i.scdn.co/image/{}", img.id),
+            height: Some(img.height.max(0) as u32),
+            width: Some(img.width.max(0) as u32),
+        })
+        .collect();
+
+    let album = AlbumSimple {
+        id: album_id,
+        name: t.album.name.clone(),
+        uri: album_uri,
+        images,
+        artists: artists.clone(),
+        release_date: None,
+    };
+
+    Track {
+        id,
+        name: t.name,
+        uri,
+        duration_ms: t.duration.max(0) as u64,
+        artists,
+        album: Some(album),
+        track_number: Some(t.number.max(0) as u32),
+        explicit: t.is_explicit,
+    }
 }

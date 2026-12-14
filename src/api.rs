@@ -108,12 +108,32 @@ impl SpotifyClient {
     pub async fn get_playlist_tracks(&self, playlist_id: &str) -> Result<Vec<Track>, String> {
         let mut all_tracks = Vec::new();
         let mut offset = 0u32;
+        let mut use_legacy = false;
         loop {
-            let path = format!("/playlists/{playlist_id}/tracks?limit=100&offset={offset}");
-            let page: Paging<PlaylistTrackItem> = self
-                .request_json(Method::GET, &path)
-                .await?
-                .ok_or_else(|| "Respuesta vacía de canciones".to_string())?;
+            let endpoint = if use_legacy { "tracks" } else { "items" };
+            let path = format!("/playlists/{playlist_id}/{endpoint}?limit=100&offset={offset}");
+            let page_res: Result<Option<Paging<PlaylistTrackItem>>, String> =
+                self.request_json(Method::GET, &path).await;
+
+            let page = match page_res {
+                Ok(Some(p)) => p,
+                Ok(None) => return Err("Respuesta vacía de canciones".to_string()),
+                Err(e) if !use_legacy && offset == 0 => {
+                    use_legacy = true;
+                    let legacy_path =
+                        format!("/playlists/{playlist_id}/tracks?limit=100&offset={offset}");
+                    match self
+                        .request_json::<Paging<PlaylistTrackItem>>(Method::GET, &legacy_path)
+                        .await
+                    {
+                        Ok(Some(p)) => p,
+                        Ok(None) => return Err("Respuesta vacía de canciones".to_string()),
+                        Err(_) => return Err(e),
+                    }
+                }
+                Err(e) => return Err(e),
+            };
+
             let count = page.items.len();
             all_tracks.extend(page.items.into_iter().filter_map(|i| i.track));
             if count < 100 || all_tracks.len() >= 1000 {
@@ -161,9 +181,15 @@ impl SpotifyClient {
         playlist_id: &str,
         uris: Vec<String>,
     ) -> Result<(), String> {
-        let path = format!("/playlists/{playlist_id}/tracks");
         let body = json!({ "uris": uris });
-        self.request_empty(Method::POST, &path, Some(body)).await
+        let items_path = format!("/playlists/{playlist_id}/items");
+        match self.request_empty(Method::POST, &items_path, Some(body.clone())).await {
+            Ok(()) => Ok(()),
+            Err(_) => {
+                let path = format!("/playlists/{playlist_id}/tracks");
+                self.request_empty(Method::POST, &path, Some(body)).await
+            }
+        }
     }
 
     pub async fn remove_tracks_from_playlist(
@@ -171,10 +197,18 @@ impl SpotifyClient {
         playlist_id: &str,
         uris: Vec<String>,
     ) -> Result<(), String> {
-        let path = format!("/playlists/{playlist_id}/tracks");
-        let tracks_json: Vec<_> = uris.into_iter().map(|u| json!({ "uri": u })).collect();
-        let body = json!({ "tracks": tracks_json });
-        self.request_empty(Method::DELETE, &path, Some(body)).await
+        let items_json: Vec<_> = uris.iter().map(|u| json!({ "uri": u })).collect();
+        let items_body = json!({ "items": items_json });
+        let items_path = format!("/playlists/{playlist_id}/items");
+        match self.request_empty(Method::DELETE, &items_path, Some(items_body)).await {
+            Ok(()) => Ok(()),
+            Err(_) => {
+                let tracks_json: Vec<_> = uris.into_iter().map(|u| json!({ "uri": u })).collect();
+                let body = json!({ "tracks": tracks_json });
+                let path = format!("/playlists/{playlist_id}/tracks");
+                self.request_empty(Method::DELETE, &path, Some(body)).await
+            }
+        }
     }
 
     pub async fn get_album_tracks(

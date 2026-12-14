@@ -127,6 +127,7 @@ impl Playlist {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct PlaylistTrackItem {
+    #[serde(alias = "item")]
     pub track: Option<Track>,
     pub added_at: Option<String>,
 }
