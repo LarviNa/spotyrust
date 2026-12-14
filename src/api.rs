@@ -152,20 +152,35 @@ impl SpotifyClient {
         public: bool,
     ) -> Result<Playlist, String> {
         let token = self.get_valid_token().await?;
-        let url = format!("{API_BASE}/users/{user_id}/playlists");
         let body = json!({
             "name": name,
             "description": description,
             "public": public,
         });
+
+        let me_url = format!("{API_BASE}/me/playlists");
         let resp = self
             .http
-            .post(&url)
-            .bearer_auth(token)
+            .post(&me_url)
+            .bearer_auth(&token)
             .json(&body)
             .send()
             .await
             .map_err(|e| format!("Error de conexión: {e}"))?;
+
+        let resp = if resp.status().is_success() {
+            resp
+        } else {
+            let legacy_url = format!("{API_BASE}/users/{user_id}/playlists");
+            self.http
+                .post(&legacy_url)
+                .bearer_auth(&token)
+                .json(&body)
+                .send()
+                .await
+                .map_err(|e| format!("Error de conexión: {e}"))?
+        };
+
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
