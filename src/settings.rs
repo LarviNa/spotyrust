@@ -1,11 +1,56 @@
+use crate::models::{AlbumSimple, Playlist, Track, UserProfile};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct LibraryCache {
+    pub updated_at_secs: u64,
+    pub user: Option<UserProfile>,
+    pub playlists: Vec<Playlist>,
+    pub saved_albums: Vec<AlbumSimple>,
+    pub saved_tracks: Vec<Track>,
+    pub saved_tracks_total: Option<u32>,
+    pub top_tracks: Vec<Track>,
+    pub recent_tracks: Vec<Track>,
+}
+
+pub fn library_cache_path() -> Option<PathBuf> {
+    dirs::config_dir().map(|d| d.join("spotirust").join("library_cache.json"))
+}
+
+pub fn load_library_cache() -> Option<LibraryCache> {
+    let path = library_cache_path()?;
+    let data = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&data).ok()
+}
+
+pub fn save_library_cache(cache: &LibraryCache) {
+    let Some(path) = library_cache_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string(cache) {
+        let _ = fs::write(path, json);
+    }
+}
+
+pub fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ThemeMode {
     Dark,
     Light,
+    LiquidGlass,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,9 +74,16 @@ impl AudioQuality {
 #[serde(default)]
 pub struct AppSettings {
     pub theme: ThemeMode,
+    pub glass_opacity: f32,
+    pub glass_tint: f32,
     pub audio_quality: AudioQuality,
     pub normalisation: bool,
     pub autoplay: bool,
+    pub eq_enabled: bool,
+    pub eq_bands_db: [f32; 5],
+    pub fade_secs: f32,
+    pub karaoke_enabled: bool,
+    pub karaoke_strength: f32,
     pub keyboard_shortcuts: bool,
     pub minimize_to_tray: bool,
     pub media_keys: bool,
@@ -41,9 +93,16 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             theme: ThemeMode::Dark,
+            glass_opacity: 0.58,
+            glass_tint: 0.55,
             audio_quality: AudioQuality::High320,
             normalisation: true,
             autoplay: true,
+            eq_enabled: false,
+            eq_bands_db: [0.0; 5],
+            fade_secs: 0.0,
+            karaoke_enabled: false,
+            karaoke_strength: 0.85,
             keyboard_shortcuts: true,
             minimize_to_tray: true,
             media_keys: true,

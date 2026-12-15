@@ -64,31 +64,57 @@ impl SpotifyClient {
         method: Method,
         path: &str,
     ) -> Result<Option<T>, String> {
-        let token = self.get_valid_token().await?;
         let url = format!("{API_BASE}{path}");
-        let resp = self
-            .http
-            .request(method, &url)
-            .bearer_auth(token)
-            .send()
-            .await
-            .map_err(|e| format!("Error de conexión: {e}"))?;
+        for attempt in 0..3 {
+            let token = self.get_valid_token().await?;
+            let resp = self
+                .http
+                .request(method.clone(), &url)
+                .bearer_auth(token)
+                .send()
+                .await
+                .map_err(|e| format!("Error de conexión: {e}"))?;
 
-        if resp.status() == StatusCode::NO_CONTENT {
-            return Ok(None);
+            if resp.status() == StatusCode::TOO_MANY_REQUESTS {
+                let wait_secs = resp
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(2);
+                if wait_secs <= 10 && attempt < 2 {
+                    tokio::time::sleep(std::time::Duration::from_secs(wait_secs.max(1))).await;
+                    continue;
+                }
+                let wait_msg = if wait_secs >= 3600 {
+                    format!("~{} h", (wait_secs + 1800) / 3600)
+                } else if wait_secs >= 60 {
+                    format!("~{} min", (wait_secs + 30) / 60)
+                } else {
+                    format!("{wait_secs} s")
+                };
+                return Err(format!(
+                    "Límite temporal de Spotify Web API (429, reintentar en {wait_msg})."
+                ));
+            }
+
+            if resp.status() == StatusCode::NO_CONTENT {
+                return Ok(None);
+            }
+
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                return Err(format_api_error(status, &text));
+            }
+
+            let parsed = resp
+                .json::<T>()
+                .await
+                .map_err(|e| format!("Error leyendo respuesta de Spotify: {e}"))?;
+            return Ok(Some(parsed));
         }
-
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            return Err(format_api_error(status, &text));
-        }
-
-        let parsed = resp
-            .json::<T>()
-            .await
-            .map_err(|e| format!("Error leyendo respuesta de Spotify: {e}"))?;
-        Ok(Some(parsed))
+        Err("Límite de peticiones de Spotify (429). Intenta en unos segundos.".to_string())
     }
 
     pub async fn get_me(&self) -> Result<UserProfile, String> {
@@ -98,11 +124,11 @@ impl SpotifyClient {
     }
 
     pub async fn get_playlists(&self) -> Result<Vec<Playlist>, String> {
-        let page: Paging<Playlist> = self
+        let page: Paging<Option<Playlist>> = self
             .request_json(Method::GET, "/me/playlists?limit=50")
             .await?
             .ok_or_else(|| "Respuesta vacía de playlists".to_string())?;
-        Ok(page.items)
+        Ok(page.items.into_iter().flatten().collect())
     }
 
     pub async fn get_playlist_tracks(&self, playlist_id: &str) -> Result<Vec<Track>, String> {

@@ -1,3 +1,4 @@
+use crate::dsp::{EqSink, SharedDspConfig};
 use crate::models::{AlbumSimple, ArtistSimple, Device, PlaybackState, SpotifyImage, Track};
 use crate::settings::AudioQuality;
 use librespot::core::{
@@ -58,6 +59,7 @@ pub struct LocalPlayer {
     player: Arc<Player>,
     mixer: SoftMixer,
     state: Arc<Mutex<InternalState>>,
+    dsp: SharedDspConfig,
 }
 
 fn librespot_cache_dir() -> PathBuf {
@@ -73,6 +75,7 @@ impl LocalPlayer {
         quality: AudioQuality,
         normalisation: bool,
         autoplay: bool,
+        dsp: SharedDspConfig,
         autoplay_tx: UnboundedSender<Track>,
     ) -> Result<Self, String> {
         let session_config = SessionConfig::default();
@@ -120,7 +123,7 @@ impl LocalPlayer {
 
         let backend = audio_backend::find(None)
             .ok_or_else(|| "No se encontró backend de audio en el sistema".to_string())?;
-        let audio_format = AudioFormat::default();
+        let audio_format = AudioFormat::F32;
 
         let mut player_config = PlayerConfig::default();
         player_config.bitrate = match quality {
@@ -130,11 +133,12 @@ impl LocalPlayer {
         };
         player_config.normalisation = normalisation;
 
+        let dsp_for_sink = dsp.clone();
         let player = Player::new(
             player_config,
             session.clone(),
             mixer.get_soft_volume(),
-            move || backend(None, audio_format),
+            move || Box::new(EqSink::new(backend(None, audio_format), dsp_for_sink.clone())),
         );
 
         let mut init_state = InternalState::default();
@@ -143,16 +147,24 @@ impl LocalPlayer {
         let mut event_rx = player.get_player_event_channel();
         let state_clone = Arc::clone(&state);
         let player_clone = Arc::clone(&player);
+        let dsp_events = dsp.clone();
 
         rt.spawn(async move {
             while let Some(event) = event_rx.recv().await {
                 match event {
                     PlayerEvent::Playing { position_ms, .. } => {
-                        if let Ok(mut st) = state_clone.lock() {
+                        let dur = if let Ok(mut st) = state_clone.lock() {
                             st.is_playing = true;
                             st.progress_ms = position_ms as u64;
                             st.last_tick = Instant::now();
-                        }
+                            st.queue
+                                .get(st.current_index)
+                                .map(|t| t.duration_ms)
+                                .unwrap_or(0)
+                        } else {
+                            0
+                        };
+                        dsp_events.set_track_timing(dur, position_ms as u64);
                     }
                     PlayerEvent::Paused { position_ms, .. } => {
                         if let Ok(mut st) = state_clone.lock() {
@@ -169,23 +181,47 @@ impl LocalPlayer {
                     PlayerEvent::Seeked { position_ms, .. }
                     | PlayerEvent::PositionCorrection { position_ms, .. }
                     | PlayerEvent::PositionChanged { position_ms, .. } => {
-                        if let Ok(mut st) = state_clone.lock() {
+                        let dur = if let Ok(mut st) = state_clone.lock() {
                             st.progress_ms = position_ms as u64;
                             st.last_tick = Instant::now();
+                            st.queue
+                                .get(st.current_index)
+                                .map(|t| t.duration_ms)
+                                .unwrap_or(0)
+                        } else {
+                            0
+                        };
+                        dsp_events.set_track_timing(dur, position_ms as u64);
+                    }
+                    PlayerEvent::TimeToPreloadNextTrack { .. } => {
+                        let next_uri = {
+                            let st = state_clone.lock().unwrap();
+                            peek_next_uri(&st)
+                        };
+                        if let Some(uri_str) = next_uri {
+                            if let Ok(uri) = SpotifyUri::from_uri(&uri_str) {
+                                player_clone.preload(uri);
+                            }
                         }
                     }
                     PlayerEvent::EndOfTrack { .. } => {
-                        let (next_uri, finished_for_autoplay) = {
+                        let (next_uri, next_dur, finished_for_autoplay) = {
                             let mut st = state_clone.lock().unwrap();
                             let next = advance_index(&mut st);
+                            let dur = st
+                                .queue
+                                .get(st.current_index)
+                                .map(|t| t.duration_ms)
+                                .unwrap_or(0);
                             let seed = if next.is_none() && st.autoplay {
                                 st.queue.get(st.current_index).cloned()
                             } else {
                                 None
                             };
-                            (next, seed)
+                            (next, dur, seed)
                         };
                         if let Some(uri_str) = next_uri {
+                            dsp_events.set_track_timing(next_dur, 0);
                             if let Ok(uri) = SpotifyUri::from_uri(&uri_str) {
                                 player_clone.load(uri, true, 0);
                             }
@@ -209,6 +245,7 @@ impl LocalPlayer {
             player,
             mixer,
             state,
+            dsp,
         })
     }
 
@@ -255,6 +292,7 @@ impl LocalPlayer {
         let uri = SpotifyUri::from_uri(&uri_str)
             .map_err(|e| format!("URI de canción inválida ({uri_str}): {e}"))?;
 
+        let dur_ms = tracks[idx].duration_ms;
         {
             let mut st = self.state.lock().unwrap();
             st.queue = tracks;
@@ -266,6 +304,7 @@ impl LocalPlayer {
             st.is_playing = false;
         }
 
+        self.dsp.set_track_timing(dur_ms, 0);
         self.player.load(uri, true, 0);
         Ok(())
     }
@@ -480,6 +519,30 @@ fn sync_elapsed(st: &mut InternalState) {
         st.progress_ms = st.progress_ms.saturating_add(elapsed).min(max_dur);
     }
     st.last_tick = Instant::now();
+}
+
+fn peek_next_uri(st: &InternalState) -> Option<String> {
+    if st.queue.is_empty() {
+        return None;
+    }
+    if st.repeat_state == "track" {
+        return Some(st.queue[st.current_index].uri.clone());
+    }
+    if let Some(&fwd) = st.forward_history.last() {
+        if let Some(t) = st.queue.get(fwd) {
+            return Some(t.uri.clone());
+        }
+    }
+    if st.shuffle {
+        return None;
+    }
+    if st.current_index + 1 < st.queue.len() {
+        Some(st.queue[st.current_index + 1].uri.clone())
+    } else if st.repeat_state == "context" {
+        Some(st.queue[0].uri.clone())
+    } else {
+        None
+    }
 }
 
 fn advance_index(st: &mut InternalState) -> Option<String> {

@@ -1,4 +1,13 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    let opt = Option::deserialize(deserializer)?;
+    Ok(opt.unwrap_or_default())
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct SpotifyImage {
@@ -13,7 +22,7 @@ pub struct UserProfile {
     pub display_name: Option<String>,
     pub email: Option<String>,
     pub product: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub images: Vec<SpotifyImage>,
 }
 
@@ -29,9 +38,9 @@ pub struct Artist {
     pub id: String,
     pub name: String,
     pub uri: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub images: Vec<SpotifyImage>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub genres: Vec<String>,
 }
 
@@ -40,9 +49,9 @@ pub struct AlbumSimple {
     pub id: Option<String>,
     pub name: String,
     pub uri: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub images: Vec<SpotifyImage>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub artists: Vec<ArtistSimple>,
     pub release_date: Option<String>,
 }
@@ -53,7 +62,7 @@ pub struct Track {
     pub name: String,
     pub uri: String,
     pub duration_ms: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub artists: Vec<ArtistSimple>,
     pub album: Option<AlbumSimple>,
     pub track_number: Option<u32>,
@@ -113,7 +122,7 @@ pub struct Playlist {
     pub name: String,
     pub description: Option<String>,
     pub uri: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub images: Vec<SpotifyImage>,
     pub owner: Option<PlaylistOwner>,
     pub tracks: Option<PlaylistTracksRef>,

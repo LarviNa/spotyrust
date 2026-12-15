@@ -1,5 +1,6 @@
 use crate::api::SpotifyClient;
 use crate::auth::{self, DEFAULT_CLIENT_ID, REDIRECT_URI};
+use crate::dsp::{SharedDspConfig, EQ_BAND_LABELS, EQ_PRESETS};
 use crate::lyrics::{self, LyricsData};
 use crate::models::*;
 use crate::os_integration::{OsAction, OsIntegration};
@@ -15,6 +16,56 @@ use tokio::sync::mpsc;
 const SPOTIFY_GREEN: Color32 = Color32::from_rgb(29, 185, 84);
 const BG_BLACK: Color32 = Color32::from_rgb(0, 0, 0);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HomeFilter {
+    All,
+    Playlists,
+    Albums,
+    Tracks,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SortOrder {
+    Original,
+    TitleAsc,
+    ArtistAsc,
+    AlbumAsc,
+    DurationAsc,
+    DurationDesc,
+}
+
+impl SortOrder {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Original => "Orden original",
+            Self::TitleAsc => "Título (A–Z)",
+            Self::ArtistAsc => "Artista (A–Z)",
+            Self::AlbumAsc => "Álbum (A–Z)",
+            Self::DurationAsc => "Duración (menor)",
+            Self::DurationDesc => "Duración (mayor)",
+        }
+    }
+
+    fn apply(&self, tracks: &mut [Track]) {
+        match self {
+            Self::Original => {}
+            Self::TitleAsc => tracks.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+            Self::ArtistAsc => tracks.sort_by(|a, b| {
+                a.artist_names()
+                    .to_lowercase()
+                    .cmp(&b.artist_names().to_lowercase())
+            }),
+            Self::AlbumAsc => tracks.sort_by(|a, b| {
+                a.album_name()
+                    .to_lowercase()
+                    .cmp(&b.album_name().to_lowercase())
+            }),
+            Self::DurationAsc => tracks.sort_by_key(|t| t.duration_ms),
+            Self::DurationDesc => tracks.sort_by(|a, b| b.duration_ms.cmp(&a.duration_ms)),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Palette {
     bg_sidebar: Color32,
@@ -26,11 +77,12 @@ struct Palette {
     text_secondary: Color32,
     slider_rail: Color32,
     border: Color32,
+    card_stroke: Stroke,
 }
 
 impl Palette {
-    fn from_theme(mode: ThemeMode) -> Self {
-        match mode {
+    fn from_settings(settings: &AppSettings) -> Self {
+        match settings.theme {
             ThemeMode::Dark => Self {
                 bg_sidebar: Color32::from_rgb(0, 0, 0),
                 bg_main: Color32::from_rgb(18, 18, 18),
@@ -41,6 +93,7 @@ impl Palette {
                 text_secondary: Color32::from_rgb(179, 179, 179),
                 slider_rail: Color32::from_rgb(72, 72, 72),
                 border: Color32::from_rgb(40, 40, 40),
+                card_stroke: Stroke::NONE,
             },
             ThemeMode::Light => Self {
                 bg_sidebar: Color32::from_rgb(242, 243, 245),
@@ -52,7 +105,52 @@ impl Palette {
                 text_secondary: Color32::from_rgb(90, 95, 105),
                 slider_rail: Color32::from_rgb(200, 204, 210),
                 border: Color32::from_rgb(220, 222, 226),
+                card_stroke: Stroke::new(1.0_f32, Color32::from_rgb(232, 235, 240)),
             },
+            ThemeMode::LiquidGlass => {
+                let op = settings.glass_opacity.clamp(0.15, 0.90);
+                Self {
+                    bg_sidebar: Color32::from_rgba_unmultiplied(
+                        10,
+                        12,
+                        18,
+                        (op * 235.0).clamp(55.0, 235.0) as u8,
+                    ),
+                    bg_main: Color32::from_rgba_unmultiplied(
+                        8,
+                        10,
+                        16,
+                        (op * 145.0).clamp(20.0, 185.0) as u8,
+                    ),
+                    // Dark smoked frosted glass so white/light text is always crisp even on white album covers
+                    bg_card: Color32::from_rgba_unmultiplied(
+                        12,
+                        15,
+                        22,
+                        (op * 215.0).clamp(48.0, 225.0) as u8,
+                    ),
+                    bg_hover: Color32::from_rgba_unmultiplied(
+                        28,
+                        34,
+                        48,
+                        (op * 235.0).clamp(80.0, 240.0) as u8,
+                    ),
+                    bg_player: Color32::from_rgba_unmultiplied(
+                        10,
+                        12,
+                        18,
+                        (op * 245.0).clamp(95.0, 245.0) as u8,
+                    ),
+                    text_primary: Color32::from_rgb(252, 253, 255),
+                    text_secondary: Color32::from_rgb(208, 214, 226),
+                    slider_rail: Color32::from_rgba_unmultiplied(255, 255, 255, 72),
+                    border: Color32::from_rgba_unmultiplied(255, 255, 255, 42),
+                    card_stroke: Stroke::new(
+                        1.0_f32,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 34),
+                    ),
+                }
+            }
         }
     }
 }
@@ -85,6 +183,10 @@ enum AppMessage {
         playlist_id: String,
         tracks: Vec<Track>,
     },
+    PlaylistRecommendationsLoaded {
+        playlist_id: String,
+        tracks: Vec<Track>,
+    },
     AlbumTracksLoaded {
         album_id: String,
         tracks: Vec<Track>,
@@ -113,6 +215,10 @@ enum AppMessage {
     LyricsLoaded {
         track_uri: String,
         result: Result<LyricsData, String>,
+    },
+    CoverColorsLoaded {
+        track_uri: String,
+        colors: [Color32; 3],
     },
     LocalPlayerReady(Result<LocalPlayer, String>),
     ActionOk(Option<String>),
@@ -146,10 +252,13 @@ pub struct SpotiRustApp {
 
     // Navigation & Views
     current_view: View,
+    home_filter: HomeFilter,
     nav_back: Vec<View>,
     nav_forward: Vec<View>,
     liked_filter: String,
+    liked_sort: SortOrder,
     playlist_filter: String,
+    playlist_sort: SortOrder,
     creating_playlist: bool,
     new_playlist_name: String,
     new_playlist_public: bool,
@@ -196,8 +305,20 @@ pub struct SpotiRustApp {
     local_player_connecting: bool,
     use_local_player: bool,
     playing_from_liked: bool,
+    dsp_config: SharedDspConfig,
     autoplay_tx: mpsc::UnboundedSender<Track>,
     autoplay_rx: mpsc::UnboundedReceiver<Track>,
+
+    // Ambient cover colors (Liquid Glass & Lyrics)
+    ambient_colors: [Color32; 3],
+    target_ambient_colors: [Color32; 3],
+    ambient_track_uri: Option<String>,
+
+    // Drag & Drop to playlists + Playlist Recommendations
+    dragging_track: Option<Track>,
+    playlist_recs: Vec<Track>,
+    playlist_recs_for_id: Option<String>,
+    loading_playlist_recs: bool,
 }
 
 impl SpotiRustApp {
@@ -208,11 +329,23 @@ impl SpotiRustApp {
     ) -> Self {
         egui_extras::install_image_loaders(&cc.egui_ctx);
         let loaded_settings = settings::load_settings();
-        configure_theme(&cc.egui_ctx, loaded_settings.theme);
+        configure_theme(&cc.egui_ctx, &loaded_settings);
         let os = OsIntegration::init(cc, loaded_settings.media_keys, instance_listener);
 
         let (tx, rx) = mpsc::unbounded_channel();
         let (autoplay_tx, autoplay_rx) = mpsc::unbounded_channel();
+        let dsp_config = SharedDspConfig::new(
+            loaded_settings.eq_enabled,
+            loaded_settings.eq_bands_db,
+            loaded_settings.fade_secs,
+            loaded_settings.karaoke_enabled,
+            loaded_settings.karaoke_strength,
+        );
+        let default_ambient = [
+            Color32::from_rgb(16, 48, 72),
+            Color32::from_rgb(24, 92, 68),
+            Color32::from_rgb(38, 28, 74),
+        ];
 
         let mut app = Self {
             rt,
@@ -233,10 +366,13 @@ impl SpotiRustApp {
             saved_albums: Vec::new(),
             saved_album_ids: HashSet::new(),
             current_view: View::Home,
+            home_filter: HomeFilter::All,
             nav_back: Vec::new(),
             nav_forward: Vec::new(),
             liked_filter: String::new(),
+            liked_sort: SortOrder::Original,
             playlist_filter: String::new(),
+            playlist_sort: SortOrder::Original,
             creating_playlist: false,
             new_playlist_name: String::new(),
             new_playlist_public: false,
@@ -273,8 +409,16 @@ impl SpotiRustApp {
             local_player_connecting: false,
             use_local_player: true,
             playing_from_liked: false,
+            dsp_config,
             autoplay_tx,
             autoplay_rx,
+            ambient_colors: default_ambient,
+            target_ambient_colors: default_ambient,
+            ambient_track_uri: None,
+            dragging_track: None,
+            playlist_recs: Vec::new(),
+            playlist_recs_for_id: None,
+            loading_playlist_recs: false,
         };
 
         if let Some(tokens) = auth::load_tokens() {
@@ -285,9 +429,45 @@ impl SpotiRustApp {
                     false,
                 );
             } else {
+                // Hydrate instantly from local library cache (0 API calls on startup)
+                let mut cache_is_fresh = false;
+                if let Some(cache) = settings::load_library_cache() {
+                    if app.user.is_none() {
+                        app.user = cache.user;
+                    }
+                    if !cache.playlists.is_empty() {
+                        app.playlists = cache.playlists;
+                    }
+                    if !cache.saved_albums.is_empty() {
+                        app.saved_album_ids = cache
+                            .saved_albums
+                            .iter()
+                            .filter_map(|a| a.id.clone())
+                            .collect();
+                        app.saved_albums = cache.saved_albums;
+                    }
+                    if !cache.saved_tracks.is_empty() {
+                        app.saved_ids = cache
+                            .saved_tracks
+                            .iter()
+                            .filter_map(|t| t.id.clone())
+                            .collect();
+                        app.saved_tracks = cache.saved_tracks;
+                        app.saved_tracks_total = cache.saved_tracks_total;
+                    }
+                    if !cache.top_tracks.is_empty() {
+                        app.top_tracks = cache.top_tracks;
+                    }
+                    if !cache.recent_tracks.is_empty() {
+                        app.recent_tracks = cache.recent_tracks;
+                    }
+                    let age = settings::now_unix_secs().saturating_sub(cache.updated_at_secs);
+                    cache_is_fresh = age < 1800 && !app.saved_tracks.is_empty();
+                }
+
                 let client = SpotifyClient::new(tokens);
                 app.client = Some(client);
-                app.fetch_initial_data(&cc.egui_ctx);
+                app.fetch_initial_data_opts(&cc.egui_ctx, cache_is_fresh);
                 app.connect_local_player(&cc.egui_ctx);
             }
         }
@@ -296,7 +476,7 @@ impl SpotiRustApp {
     }
 
     fn palette(&self) -> Palette {
-        Palette::from_theme(self.settings.theme)
+        Palette::from_settings(&self.settings)
     }
 
     fn navigate_to(&mut self, target: View, ctx: &egui::Context) {
@@ -353,10 +533,11 @@ impl SpotiRustApp {
         let quality = self.settings.audio_quality;
         let norm = self.settings.normalisation;
         let autoplay = self.settings.autoplay;
+        let dsp = self.dsp_config.clone();
         let autoplay_tx = self.autoplay_tx.clone();
 
         self.rt.spawn(async move {
-            let res = LocalPlayer::connect(handle, quality, norm, autoplay, autoplay_tx).await;
+            let res = LocalPlayer::connect(handle, quality, norm, autoplay, dsp, autoplay_tx).await;
             let _ = tx.send(AppMessage::LocalPlayerReady(res));
             ctx.request_repaint();
         });
@@ -414,7 +595,25 @@ impl SpotiRustApp {
         self.current_view = View::Home;
     }
 
+    fn persist_library_cache(&self) {
+        let cache = settings::LibraryCache {
+            updated_at_secs: settings::now_unix_secs(),
+            user: self.user.clone(),
+            playlists: self.playlists.clone(),
+            saved_albums: self.saved_albums.clone(),
+            saved_tracks: self.saved_tracks.clone(),
+            saved_tracks_total: self.saved_tracks_total,
+            top_tracks: self.top_tracks.clone(),
+            recent_tracks: self.recent_tracks.clone(),
+        };
+        settings::save_library_cache(&cache);
+    }
+
     fn fetch_initial_data(&self, ctx: &egui::Context) {
+        self.fetch_initial_data_opts(ctx, false);
+    }
+
+    fn fetch_initial_data_opts(&self, ctx: &egui::Context, skip_full_liked_sync: bool) {
         let Some(client) = self.client.clone() else {
             return;
         };
@@ -440,25 +639,27 @@ impl SpotiRustApp {
             let mut total_saved = None;
             let mut next_offset = 0u32;
             let mut more_pages = false;
-            for page_idx in 0..4 {
-                let offset = page_idx * 50;
-                match client.get_saved_tracks_page(offset, 50).await {
-                    Ok((mut items, tot)) => {
-                        if tot.is_some() {
-                            total_saved = tot;
+            if !skip_full_liked_sync {
+                for page_idx in 0..2 {
+                    let offset = page_idx * 50;
+                    match client.get_saved_tracks_page(offset, 50).await {
+                        Ok((mut items, tot)) => {
+                            if tot.is_some() {
+                                total_saved = tot;
+                            }
+                            let count = items.len();
+                            all_saved.append(&mut items);
+                            next_offset = offset + count as u32;
+                            if count < 50 {
+                                more_pages = false;
+                                break;
+                            }
+                            more_pages = true;
                         }
-                        let count = items.len();
-                        all_saved.append(&mut items);
-                        next_offset = offset + count as u32;
-                        if count < 50 {
+                        Err(_) => {
                             more_pages = false;
                             break;
                         }
-                        more_pages = true;
-                    }
-                    Err(_) => {
-                        more_pages = false;
-                        break;
                     }
                 }
             }
@@ -471,7 +672,20 @@ impl SpotiRustApp {
                 ctx.request_repaint();
             }
 
-            // Continue loading all remaining liked songs in the background
+            // Load Home data, playback, and devices first before background liked-songs paging
+            let top = client.get_top_tracks().await.unwrap_or_default();
+            let recent = client.get_recently_played().await.unwrap_or_default();
+            let _ = tx.send(AppMessage::HomeDataLoaded { top, recent });
+
+            if let Ok(pb) = client.get_playback_state().await {
+                let _ = tx.send(AppMessage::PlaybackUpdated(pb));
+            }
+            if let Ok(devs) = client.get_devices().await {
+                let _ = tx.send(AppMessage::DevicesLoaded(devs));
+            }
+            ctx.request_repaint();
+
+            // Continue loading all remaining liked songs gently in the background (avoids 429 rate limits)
             if more_pages {
                 let bg_client = client.clone();
                 let bg_tx = tx.clone();
@@ -482,7 +696,8 @@ impl SpotiRustApp {
                         let mut batch = Vec::new();
                         let mut batch_total = None;
                         let mut reached_end = false;
-                        for _ in 0..4 {
+                        for _ in 0..2 {
+                            tokio::time::sleep(std::time::Duration::from_millis(350)).await;
                             match bg_client.get_saved_tracks_page(offset, 50).await {
                                 Ok((mut items, tot)) => {
                                     if tot.is_some() {
@@ -516,17 +731,6 @@ impl SpotiRustApp {
                     }
                 });
             }
-            let top = client.get_top_tracks().await.unwrap_or_default();
-            let recent = client.get_recently_played().await.unwrap_or_default();
-            let _ = tx.send(AppMessage::HomeDataLoaded { top, recent });
-
-            if let Ok(pb) = client.get_playback_state().await {
-                let _ = tx.send(AppMessage::PlaybackUpdated(pb));
-            }
-            if let Ok(devs) = client.get_devices().await {
-                let _ = tx.send(AppMessage::DevicesLoaded(devs));
-            }
-            ctx.request_repaint();
         });
     }
 
@@ -720,7 +924,33 @@ impl SpotiRustApp {
     }
 
 
-    fn add_to_playlist(&self, playlist_id: String, track_uri: String, ctx: &egui::Context) {
+    fn add_to_playlist_named(
+        &mut self,
+        playlist_id: String,
+        playlist_name: String,
+        track: Track,
+        ctx: &egui::Context,
+    ) {
+        let track_uri = track.uri.clone();
+        let track_name = track.name.clone();
+        let track_key = track_dedup_key(&track);
+        // If we are currently viewing this playlist, update it live too
+        if matches!(&self.current_view, View::Playlist(id) if id == &playlist_id) {
+            let was_empty = self.current_playlist_tracks.is_empty();
+            if !self
+                .current_playlist_tracks
+                .iter()
+                .any(|t| t.uri == track_uri || track_dedup_key(t) == track_key)
+            {
+                self.current_playlist_tracks.push(track.clone());
+            }
+            self.playlist_recs
+                .retain(|t| t.uri != track_uri && track_dedup_key(t) != track_key);
+            if was_empty || self.playlist_recs.is_empty() {
+                let seeds = self.current_playlist_tracks.clone();
+                self.fetch_playlist_recommendations(playlist_id.clone(), seeds, ctx);
+            }
+        }
         let Some(client) = self.client.clone() else {
             return;
         };
@@ -729,14 +959,91 @@ impl SpotiRustApp {
         self.rt.spawn(async move {
             match client.add_tracks_to_playlist(&playlist_id, vec![track_uri]).await {
                 Ok(()) => {
-                    let _ = tx.send(AppMessage::ActionOk(Some(
-                        "Canción añadida a la playlist".to_string(),
-                    )));
+                    let _ = tx.send(AppMessage::ActionOk(Some(format!(
+                        "Añadida \"{track_name}\" a \"{playlist_name}\""
+                    ))));
                 }
                 Err(e) => {
                     let _ = tx.send(AppMessage::Error(e));
                 }
             }
+            ctx.request_repaint();
+        });
+    }
+
+    fn fetch_playlist_recommendations(
+        &mut self,
+        playlist_id: String,
+        seed_tracks: Vec<Track>,
+        ctx: &egui::Context,
+    ) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        if seed_tracks.is_empty() {
+            self.playlist_recs.clear();
+            self.playlist_recs_for_id = Some(playlist_id);
+            self.loading_playlist_recs = false;
+            return;
+        }
+        self.loading_playlist_recs = true;
+        self.playlist_recs_for_id = Some(playlist_id.clone());
+
+        let existing_uris: HashSet<String> = seed_tracks.iter().map(|t| t.uri.clone()).collect();
+        let existing_keys: HashSet<(String, String)> =
+            seed_tracks.iter().map(track_dedup_key).collect();
+        let mut artists: Vec<(Option<String>, String)> = Vec::new();
+        let mut seen_artists = HashSet::new();
+        for t in &seed_tracks {
+            for a in &t.artists {
+                let key = a.name.to_lowercase();
+                if seen_artists.insert(key) {
+                    artists.push((a.id.clone(), a.name.clone()));
+                }
+            }
+        }
+        {
+            use rand::seq::SliceRandom;
+            let mut rng = rand::thread_rng();
+            artists.shuffle(&mut rng);
+        }
+        artists.truncate(4);
+
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        self.rt.spawn(async move {
+            let mut pool = Vec::new();
+            for (art_id, art_name) in artists {
+                if let Some(id) = art_id {
+                    if let Ok(mut top) = client.get_artist_top_tracks(&id).await {
+                        pool.append(&mut top);
+                    }
+                }
+                if let Ok(search_res) = client.search(&art_name).await {
+                    if let Some(t_page) = search_res.tracks {
+                        pool.extend(t_page.items);
+                    }
+                }
+            }
+
+            let mut seen_uris = existing_uris;
+            let mut seen_keys = existing_keys;
+            pool.retain(|t| {
+                let uri_ok = seen_uris.insert(t.uri.clone());
+                let key_ok = seen_keys.insert(track_dedup_key(t));
+                uri_ok && key_ok
+            });
+            {
+                use rand::seq::SliceRandom;
+                let mut rng = rand::thread_rng();
+                pool.shuffle(&mut rng);
+            }
+            pool.truncate(10);
+
+            let _ = tx.send(AppMessage::PlaylistRecommendationsLoaded {
+                playlist_id,
+                tracks: pool,
+            });
             ctx.request_repaint();
         });
     }
@@ -866,6 +1173,40 @@ impl SpotiRustApp {
                 result,
             });
             ctx.request_repaint();
+        });
+    }
+
+    fn ensure_cover_colors_for_current(&mut self, ctx: &egui::Context) {
+        let Some(track) = self.playback.as_ref().and_then(|p| p.item.clone()) else {
+            return;
+        };
+        if self.ambient_track_uri.as_deref() == Some(track.uri.as_str()) {
+            return;
+        }
+        let Some(url) = track
+            .cover_url_small()
+            .or_else(|| track.cover_url())
+            .map(|s| s.to_string())
+        else {
+            return;
+        };
+        self.ambient_track_uri = Some(track.uri.clone());
+        let uri = track.uri.clone();
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+
+        self.rt.spawn(async move {
+            if let Ok(resp) = reqwest::get(&url).await {
+                if let Ok(bytes) = resp.bytes().await {
+                    if let Some(colors) = extract_dominant_colors(&bytes) {
+                        let _ = tx.send(AppMessage::CoverColorsLoaded {
+                            track_uri: uri,
+                            colors,
+                        });
+                        ctx.request_repaint();
+                    }
+                }
+            }
         });
     }
 
@@ -1172,13 +1513,16 @@ impl SpotiRustApp {
                 }
                 AppMessage::UserLoaded(u) => {
                     self.user = Some(u);
+                    self.persist_library_cache();
                 }
                 AppMessage::PlaylistsLoaded(pls) => {
                     self.playlists = pls;
+                    self.persist_library_cache();
                 }
                 AppMessage::SavedAlbumsLoaded(albs) => {
                     self.saved_album_ids = albs.iter().filter_map(|a| a.id.clone()).collect();
                     self.saved_albums = albs;
+                    self.persist_library_cache();
                 }
                 AppMessage::AutoplayTracksReady {
                     tracks,
@@ -1202,8 +1546,13 @@ impl SpotiRustApp {
                     self.open_playlist(id, ctx);
                 }
                 AppMessage::HomeDataLoaded { top, recent } => {
-                    self.top_tracks = top;
-                    self.recent_tracks = recent;
+                    if !top.is_empty() {
+                        self.top_tracks = top;
+                    }
+                    if !recent.is_empty() {
+                        self.recent_tracks = recent;
+                    }
+                    self.persist_library_cache();
                 }
                 AppMessage::PlaylistTracksLoaded {
                     playlist_id,
@@ -1211,7 +1560,38 @@ impl SpotiRustApp {
                 } => {
                     if self.loading_playlist_id.as_deref() == Some(&playlist_id) {
                         self.loading_playlist_id = None;
-                        self.current_playlist_tracks = tracks;
+                        self.current_playlist_tracks = tracks.clone();
+                        if self.playlist_recs_for_id.as_deref() != Some(&playlist_id) {
+                            self.playlist_recs.clear();
+                        }
+                        if !tracks.is_empty() {
+                            self.fetch_playlist_recommendations(playlist_id, tracks, ctx);
+                        } else {
+                            self.loading_playlist_recs = false;
+                        }
+                    }
+                }
+                AppMessage::PlaylistRecommendationsLoaded {
+                    playlist_id,
+                    mut tracks,
+                } => {
+                    if self.playlist_recs_for_id.as_deref() == Some(&playlist_id) {
+                        self.loading_playlist_recs = false;
+                        // Re-filter against current playlist tracks (both URI and title+artist)
+                        let cur_uris: HashSet<String> = self
+                            .current_playlist_tracks
+                            .iter()
+                            .map(|t| t.uri.clone())
+                            .collect();
+                        let cur_keys: HashSet<(String, String)> = self
+                            .current_playlist_tracks
+                            .iter()
+                            .map(track_dedup_key)
+                            .collect();
+                        tracks.retain(|t| {
+                            !cur_uris.contains(&t.uri) && !cur_keys.contains(&track_dedup_key(t))
+                        });
+                        self.playlist_recs = tracks;
                     }
                 }
                 AppMessage::AlbumTracksLoaded {
@@ -1252,6 +1632,7 @@ impl SpotiRustApp {
                         self.saved_ids = tracks.iter().filter_map(|t| t.id.clone()).collect();
                         self.saved_tracks = tracks;
                     }
+                    self.persist_library_cache();
                 }
                 AppMessage::ArtistLoaded {
                     artist_id,
@@ -1306,6 +1687,11 @@ impl SpotiRustApp {
                                 self.lyrics_error = Some(e);
                             }
                         }
+                    }
+                }
+                AppMessage::CoverColorsLoaded { track_uri, colors } => {
+                    if self.ambient_track_uri.as_deref() == Some(track_uri.as_str()) {
+                        self.target_ambient_colors = colors;
                     }
                 }
                 AppMessage::DevicesLoaded(devs) => {
@@ -1576,7 +1962,35 @@ impl eframe::App for SpotiRustApp {
             }
         }
 
+        self.ensure_cover_colors_for_current(ctx);
+
+        // Smoothly interpolate ambient gradient colors
+        let mut animating_ambient = false;
+        for i in 0..3 {
+            let next = lerp_color(self.ambient_colors[i], self.target_ambient_colors[i], 0.08);
+            if next != self.ambient_colors[i] {
+                self.ambient_colors[i] = next;
+                animating_ambient = true;
+            }
+        }
+        if animating_ambient {
+            ctx.request_repaint_after(std::time::Duration::from_millis(33));
+        }
+
         let pal = self.palette();
+
+        // Full-window dynamic ambient aura for Liquid Glass mode
+        if self.settings.theme == ThemeMode::LiquidGlass {
+            let screen_rect = ctx.screen_rect();
+            let bg_painter = ctx.layer_painter(egui::LayerId::background());
+            paint_ambient_gradient(
+                &bg_painter,
+                screen_rect,
+                self.ambient_colors,
+                false,
+                self.settings.glass_tint,
+            );
+        }
 
         // Bottom Player Bar
         egui::TopBottomPanel::bottom("player_bar")
@@ -1599,6 +2013,11 @@ impl eframe::App for SpotiRustApp {
             .frame(
                 egui::Frame::none()
                     .fill(pal.bg_sidebar)
+                    .stroke(if self.settings.theme == ThemeMode::LiquidGlass {
+                        Stroke::new(1.0_f32, pal.border)
+                    } else {
+                        Stroke::NONE
+                    })
                     .inner_margin(Margin::symmetric(12.0, 14.0)),
             )
             .show(ctx, |ui| {
@@ -1606,13 +2025,32 @@ impl eframe::App for SpotiRustApp {
             });
 
         // Main Content Area
+        let main_fill = if self.current_view == View::Lyrics
+            && self.settings.theme != ThemeMode::LiquidGlass
+        {
+            Color32::TRANSPARENT
+        } else {
+            pal.bg_main
+        };
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
-                    .fill(pal.bg_main)
+                    .fill(main_fill)
                     .inner_margin(Margin::symmetric(24.0, 14.0)),
             )
             .show(ctx, |ui| {
+                if self.current_view == View::Lyrics
+                    && self.settings.theme != ThemeMode::LiquidGlass
+                {
+                    let rect = ui.max_rect().expand2(Vec2::new(24.0, 14.0));
+                    paint_ambient_gradient(
+                        ui.painter(),
+                        rect,
+                        self.ambient_colors,
+                        self.settings.theme == ThemeMode::Light,
+                        0.75,
+                    );
+                }
                 // Top Back / Forward navigation bar
                 ui.horizontal(|ui| {
                     let back_btn = egui::Button::new(
@@ -1696,6 +2134,45 @@ impl eframe::App for SpotiRustApp {
                     View::Settings => self.render_settings_view(ui, ctx),
                 }
             });
+
+        // Floating Drag & Drop preview badge when dragging a track to a playlist
+        if let Some(dragged) = self.dragging_track.clone() {
+            let primary_down = ctx.input(|i| i.pointer.primary_down());
+            if !primary_down {
+                self.dragging_track = None;
+            } else {
+                ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                if let Some(pos) = ctx.input(|i| i.pointer.hover_pos().or(i.pointer.interact_pos()))
+                {
+                    let label = format!("♪ {} — {}", dragged.name, dragged.artist_names());
+                    let short = if label.chars().count() > 44 {
+                        let s: String = label.chars().take(43).collect();
+                        format!("{s}…")
+                    } else {
+                        label
+                    };
+                    egui::Area::new(egui::Id::new("drag_track_ghost"))
+                        .order(egui::Order::Tooltip)
+                        .fixed_pos(pos + Vec2::new(14.0, 14.0))
+                        .interactable(false)
+                        .show(ctx, |ui| {
+                            egui::Frame::none()
+                                .fill(Color32::from_rgba_unmultiplied(16, 20, 28, 235))
+                                .stroke(Stroke::new(1.5_f32, SPOTIFY_GREEN))
+                                .rounding(Rounding::same(8.0))
+                                .inner_margin(Margin::symmetric(10.0, 6.0))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(short)
+                                            .size(12.5)
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                    );
+                                });
+                        });
+                }
+            }
+        }
     }
 }
 
@@ -1796,10 +2273,14 @@ impl SpotiRustApp {
         });
 
         let pal = self.palette();
+        let has_native_player = self.local_player.is_some();
         let user_summary = self.user.as_ref().map(|u| {
             let name = u.display_name.as_deref().unwrap_or(&u.id);
-            let plan = u.product.as_deref().unwrap_or("free");
-            format!("{name} ({plan})")
+            match u.product.as_deref() {
+                Some(plan) if !plan.is_empty() => format!("{name} ({plan})"),
+                _ if has_native_player => format!("{name} (premium)"),
+                _ => name.to_string(),
+            }
         });
         if let Some(summary) = user_summary {
             ui.add_space(6.0);
@@ -1905,6 +2386,10 @@ impl SpotiRustApp {
 
         egui::ScrollArea::vertical().show(ui, |ui| {
             let pls = self.playlists.clone();
+            let pointer_pos = ctx.input(|i| i.pointer.hover_pos().or(i.pointer.interact_pos()));
+            let pointer_released = ctx.input(|i| i.pointer.any_released());
+            let is_dragging = self.dragging_track.is_some();
+
             for pl in pls {
                 let selected = matches!(&self.current_view, View::Playlist(id) if id == &pl.id);
                 let col = if selected {
@@ -1919,7 +2404,30 @@ impl SpotiRustApp {
                         Color32::TRANSPARENT
                     })
                     .min_size(Vec2::new(ui.available_width(), 28.0));
-                if ui.add(btn).clicked() {
+                let btn_resp = ui.add(btn);
+
+                if is_dragging {
+                    let hovered_drop =
+                        pointer_pos.map(|p| btn_resp.rect.contains(p)).unwrap_or(false);
+                    if hovered_drop {
+                        ui.painter().rect(
+                            btn_resp.rect,
+                            Rounding::same(6.0),
+                            Color32::from_rgba_unmultiplied(29, 185, 84, 55),
+                            Stroke::new(1.5_f32, SPOTIFY_GREEN),
+                        );
+                        if pointer_released {
+                            if let Some(dragged) = self.dragging_track.take() {
+                                self.add_to_playlist_named(
+                                    pl.id.clone(),
+                                    pl.name.clone(),
+                                    dragged,
+                                    ctx,
+                                );
+                            }
+                        }
+                    }
+                } else if btn_resp.clicked() {
                     self.open_playlist(pl.id.clone(), ctx);
                 }
             }
@@ -1929,44 +2437,669 @@ impl SpotiRustApp {
     fn render_home(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let pal = self.palette();
         egui::ScrollArea::vertical().show(ui, |ui| {
+            // Greeting + Spotify-style filter pills
             let greeting = if let Some(u) = &self.user {
                 format!("Hola, {}", u.display_name.as_deref().unwrap_or(&u.id))
             } else {
                 "Inicio".to_string()
             };
-            ui.label(RichText::new(greeting).size(26.0).strong().color(pal.text_primary));
-            ui.add_space(16.0);
-
-            if !self.top_tracks.is_empty() {
-                ui.label(
-                    RichText::new("Tus canciones más escuchadas")
-                        .size(18.0)
-                        .strong()
-                        .color(pal.text_primary),
-                );
-                ui.add_space(8.0);
-                let tracks = self.top_tracks.clone();
-                self.render_track_list(ui, &tracks, None, ctx);
-                ui.add_space(22.0);
-            }
-
             ui.label(
-                RichText::new("Escuchado recientemente")
-                    .size(18.0)
+                RichText::new(greeting)
+                    .size(26.0)
                     .strong()
                     .color(pal.text_primary),
             );
-            ui.add_space(8.0);
-            if self.recent_tracks.is_empty() {
+            ui.add_space(10.0);
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                for (filt, label) in [
+                    (HomeFilter::All, "Todo"),
+                    (HomeFilter::Playlists, "Playlists"),
+                    (HomeFilter::Albums, "Álbumes"),
+                    (HomeFilter::Tracks, "Canciones"),
+                ] {
+                    let active = self.home_filter == filt;
+                    let (bg, fg) = if active {
+                        if self.settings.theme == ThemeMode::Light {
+                            (SPOTIFY_GREEN, Color32::WHITE)
+                        } else {
+                            (Color32::WHITE, BG_BLACK)
+                        }
+                    } else {
+                        (pal.bg_card, pal.text_primary)
+                    };
+                    let pill = egui::Button::new(RichText::new(label).size(13.0).strong().color(fg))
+                        .fill(bg)
+                        .stroke(if active { Stroke::NONE } else { pal.card_stroke })
+                        .rounding(Rounding::same(16.0))
+                        .min_size(Vec2::new(62.0, 28.0));
+                    if ui.add(pill).clicked() {
+                        self.home_filter = filt;
+                    }
+                }
+            });
+            ui.add_space(16.0);
+
+            let avail_w = ui.available_width().max(380.0);
+
+            // 1. Quick-Access 2-Column Grid (Spotify-style top 8 horizontal tiles with covers)
+            if self.home_filter == HomeFilter::All {
+                #[derive(Clone)]
+                enum QuickTile {
+                    Liked,
+                    Playlist(Playlist),
+                    Album(AlbumSimple),
+                }
+
+                let mut tiles: Vec<QuickTile> = Vec::with_capacity(8);
+                tiles.push(QuickTile::Liked);
+
+                // Interleave saved albums and playlists that have cover art first
+                let mut albums_iter = self.saved_albums.iter().cloned();
+                let mut pls_iter = self
+                    .playlists
+                    .iter()
+                    .filter(|p| p.cover_url().is_some())
+                    .cloned();
+                while tiles.len() < 8 {
+                    let mut added = false;
+                    if let Some(alb) = albums_iter.next() {
+                        tiles.push(QuickTile::Album(alb));
+                        added = true;
+                    }
+                    if tiles.len() < 8 {
+                        if let Some(pl) = pls_iter.next() {
+                            tiles.push(QuickTile::Playlist(pl));
+                            added = true;
+                        }
+                    }
+                    if !added {
+                        break;
+                    }
+                }
+
+                let tile_w = ((avail_w - 12.0) / 2.0).floor().max(180.0);
+                let tile_h = 56.0_f32;
+                for (row_idx, row) in tiles.chunks(2).enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        for (col_idx, tile) in row.iter().enumerate() {
+                            let (card_rect, _) = ui.allocate_exact_size(
+                                Vec2::new(tile_w, tile_h),
+                                egui::Sense::hover(),
+                            );
+
+                            // Clickable hit-box (left/middle area excluding Play button)
+                            let mut click_rect = card_rect;
+                            click_rect.max.x = (card_rect.max.x - 46.0).max(card_rect.min.x);
+                            let tile_resp = ui
+                                .interact(
+                                    click_rect,
+                                    ui.make_persistent_id(("quick_tile", row_idx, col_idx)),
+                                    egui::Sense::click(),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+
+                            // Card background + hover highlight + crisp border
+                            let bg = if tile_resp.hovered() {
+                                pal.bg_hover
+                            } else {
+                                pal.bg_card
+                            };
+                            ui.painter().rect(
+                                card_rect,
+                                Rounding::same(8.0),
+                                bg,
+                                pal.card_stroke,
+                            );
+
+                            // Left 56x56 flush cover rect
+                            let cover_rect = egui::Rect::from_min_size(
+                                card_rect.min,
+                                Vec2::splat(tile_h),
+                            );
+                            let cover_rounding = Rounding {
+                                nw: 8.0,
+                                sw: 8.0,
+                                ne: 0.0,
+                                se: 0.0,
+                            };
+
+                            let title_text: String = match tile {
+                                QuickTile::Liked => {
+                                    ui.painter().rect_filled(
+                                        cover_rect,
+                                        cover_rounding,
+                                        Color32::from_rgb(84, 58, 224),
+                                    );
+                                    ui.painter().text(
+                                        cover_rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        "♥",
+                                        egui::FontId::proportional(24.0),
+                                        Color32::WHITE,
+                                    );
+                                    "Tus Me Gusta".to_string()
+                                }
+                                QuickTile::Playlist(pl) => {
+                                    if let Some(url) = pl.cover_url() {
+                                        ui.put(
+                                            cover_rect,
+                                            egui::Image::new(url)
+                                                .fit_to_exact_size(Vec2::splat(tile_h))
+                                                .rounding(cover_rounding),
+                                        );
+                                    } else {
+                                        ui.painter().rect_filled(
+                                            cover_rect,
+                                            cover_rounding,
+                                            pal.bg_hover,
+                                        );
+                                        ui.painter().text(
+                                            cover_rect.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            "♪",
+                                            egui::FontId::proportional(22.0),
+                                            pal.text_secondary,
+                                        );
+                                    }
+                                    pl.name.clone()
+                                }
+                                QuickTile::Album(alb) => {
+                                    if let Some(url) =
+                                        alb.images.first().map(|i| i.url.as_str())
+                                    {
+                                        ui.put(
+                                            cover_rect,
+                                            egui::Image::new(url)
+                                                .fit_to_exact_size(Vec2::splat(tile_h))
+                                                .rounding(cover_rounding),
+                                        );
+                                    }
+                                    alb.name.clone()
+                                }
+                            };
+
+                            // Left-aligned, vertically-centered truncated title
+                            let text_rect = egui::Rect::from_min_max(
+                                egui::pos2(card_rect.min.x + tile_h + 12.0, card_rect.min.y),
+                                egui::pos2(card_rect.max.x - 48.0, card_rect.max.y),
+                            );
+                            ui.allocate_new_ui(
+                                egui::UiBuilder::new()
+                                    .max_rect(text_rect)
+                                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                                |ui| {
+                                    ui.set_clip_rect(ui.clip_rect().intersect(text_rect));
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&title_text)
+                                                .size(14.0)
+                                                .strong()
+                                                .color(pal.text_primary),
+                                        )
+                                        .truncate(),
+                                    );
+                                },
+                            );
+
+                            // Right-aligned vertically-centered Play button
+                            let play_rect = egui::Rect::from_center_size(
+                                egui::pos2(card_rect.max.x - 24.0, card_rect.center().y),
+                                Vec2::splat(30.0),
+                            );
+                            let play_btn = egui::Button::new(
+                                RichText::new("▶").size(13.0).color(BG_BLACK),
+                            )
+                            .fill(SPOTIFY_GREEN)
+                            .rounding(Rounding::same(15.0))
+                            .min_size(Vec2::splat(30.0));
+                            if ui.put(play_rect, play_btn).clicked() {
+                                match tile {
+                                    QuickTile::Liked => {
+                                        if !self.saved_tracks.is_empty() {
+                                            let liked = self.saved_tracks.clone();
+                                            self.playing_from_liked = true;
+                                            self.play_tracks_smart(&liked, 0, None, ctx);
+                                        }
+                                    }
+                                    QuickTile::Playlist(pl) => {
+                                        self.open_playlist(pl.id.clone(), ctx);
+                                        self.play_context(pl.uri.clone(), None, ctx);
+                                    }
+                                    QuickTile::Album(alb) => {
+                                        self.fetch_album_tracks(alb.clone(), true, false, ctx);
+                                    }
+                                }
+                            }
+
+                            if tile_resp.clicked() {
+                                match tile {
+                                    QuickTile::Liked => self.navigate_to(View::LikedSongs, ctx),
+                                    QuickTile::Playlist(pl) => {
+                                        self.open_playlist(pl.id.clone(), ctx);
+                                    }
+                                    QuickTile::Album(alb) => {
+                                        self.fetch_album_tracks(alb.clone(), false, true, ctx);
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    ui.add_space(8.0);
+                }
+
+                ui.add_space(16.0);
+
+                // 2. Spotlight Banner ("Destacado para ti" — big cover + controls like Spotify)
+                let spotlight = self
+                    .recent_tracks
+                    .first()
+                    .or_else(|| self.top_tracks.first())
+                    .cloned();
+                if let Some(spot) = spotlight {
+                    ui.label(
+                        RichText::new("Destacado para ti")
+                            .size(19.0)
+                            .strong()
+                            .color(pal.text_primary),
+                    );
+                    ui.add_space(8.0);
+                    egui::Frame::none()
+                        .fill(pal.bg_card)
+                        .stroke(pal.card_stroke)
+                        .rounding(Rounding::same(12.0))
+                        .inner_margin(Margin::same(16.0))
+                        .show(ui, |ui| {
+                            ui.set_width((avail_w - 32.0).max(320.0));
+                            ui.horizontal(|ui| {
+                                if let Some(cover) =
+                                    spot.cover_url().or_else(|| spot.cover_url_small())
+                                {
+                                    let img_resp = ui.add(
+                                        egui::Image::new(cover)
+                                            .fit_to_exact_size(Vec2::splat(138.0))
+                                            .rounding(Rounding::same(10.0))
+                                            .sense(egui::Sense::click()),
+                                    );
+                                    if let Some(alb) = &spot.album {
+                                        if alb.id.is_some()
+                                            && img_resp.on_hover_text("Ver álbum").clicked()
+                                        {
+                                            self.fetch_album_tracks(alb.clone(), false, true, ctx);
+                                        }
+                                    }
+                                    ui.add_space(18.0);
+                                }
+                                ui.vertical(|ui| {
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        RichText::new(format!("CANCIÓN • {}", spot.album_name()))
+                                            .size(11.5)
+                                            .strong()
+                                            .color(pal.text_secondary),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new(&spot.name)
+                                            .size(23.0)
+                                            .strong()
+                                            .color(pal.text_primary),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        self.render_clickable_artists(
+                                            ui,
+                                            &spot.artists,
+                                            pal.text_secondary,
+                                            14.0,
+                                            ctx,
+                                        );
+                                    });
+                                    ui.add_space(14.0);
+                                    ui.horizontal(|ui| {
+                                        let play_btn = egui::Button::new(
+                                            RichText::new("▶  Reproducir")
+                                                .size(13.5)
+                                                .strong()
+                                                .color(BG_BLACK),
+                                        )
+                                        .fill(SPOTIFY_GREEN)
+                                        .rounding(Rounding::same(18.0))
+                                        .min_size(Vec2::new(118.0, 34.0));
+                                        if ui.add(play_btn).clicked() {
+                                            let list = if !self.recent_tracks.is_empty() {
+                                                self.recent_tracks.clone()
+                                            } else {
+                                                self.top_tracks.clone()
+                                            };
+                                            self.play_tracks_smart(&list, 0, None, ctx);
+                                        }
+                                        ui.add_space(8.0);
+                                        let liked = spot
+                                            .id
+                                            .as_ref()
+                                            .map(|id| self.saved_ids.contains(id))
+                                            .unwrap_or(false);
+                                        let like_btn = egui::Button::new(
+                                            RichText::new(if liked { "♥" } else { "♡" })
+                                                .size(16.0)
+                                                .color(if liked {
+                                                    SPOTIFY_GREEN
+                                                } else {
+                                                    pal.text_primary
+                                                }),
+                                        )
+                                        .fill(pal.bg_hover)
+                                        .rounding(Rounding::same(18.0))
+                                        .min_size(Vec2::splat(34.0));
+                                        if ui.add(like_btn).clicked() {
+                                            self.toggle_like(&spot, ctx);
+                                        }
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("+ Cola")
+                                                        .size(12.5)
+                                                        .color(pal.text_primary),
+                                                )
+                                                .fill(pal.bg_hover)
+                                                .rounding(Rounding::same(18.0))
+                                                .min_size(Vec2::new(68.0, 34.0)),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.add_track_to_queue_smart(&spot, ctx);
+                                        }
+                                    });
+                                });
+                            });
+                        });
+                    ui.add_space(22.0);
+                }
+            }
+
+            // 3. Visual Playlists Grid
+            if matches!(self.home_filter, HomeFilter::All | HomeFilter::Playlists)
+                && !self.playlists.is_empty()
+            {
                 ui.label(
-                    RichText::new("No hay historial reciente o está cargando...")
-                        .color(pal.text_secondary),
+                    RichText::new("Tus playlists")
+                        .size(19.0)
+                        .strong()
+                        .color(pal.text_primary),
                 );
-            } else {
-                let tracks = self.recent_tracks.clone();
-                self.render_track_list(ui, &tracks, None, ctx);
+                ui.add_space(10.0);
+                let pls: Vec<Playlist> = if self.home_filter == HomeFilter::All {
+                    self.playlists.iter().take(10).cloned().collect()
+                } else {
+                    self.playlists.clone()
+                };
+                self.render_playlist_card_grid(ui, &pls, ctx);
+                ui.add_space(22.0);
+            }
+
+            // 4. Visual Saved Albums Grid
+            if matches!(self.home_filter, HomeFilter::All | HomeFilter::Albums)
+                && !self.saved_albums.is_empty()
+            {
+                ui.label(
+                    RichText::new("Tus álbumes guardados")
+                        .size(19.0)
+                        .strong()
+                        .color(pal.text_primary),
+                );
+                ui.add_space(10.0);
+                let albums: Vec<AlbumSimple> = if self.home_filter == HomeFilter::All {
+                    self.saved_albums.iter().take(10).cloned().collect()
+                } else {
+                    self.saved_albums.clone()
+                };
+                self.render_album_grid(ui, &albums, ctx);
+                ui.add_space(22.0);
+            }
+
+            // 5. Visual Top Tracks Cover Grid
+            if matches!(self.home_filter, HomeFilter::All | HomeFilter::Tracks)
+                && !self.top_tracks.is_empty()
+            {
+                ui.label(
+                    RichText::new("Tus canciones más escuchadas")
+                        .size(19.0)
+                        .strong()
+                        .color(pal.text_primary),
+                );
+                ui.add_space(10.0);
+                let tracks = self.top_tracks.clone();
+                self.render_track_card_grid(ui, &tracks, 10, ctx);
+                ui.add_space(22.0);
+            }
+
+            // 6. Visual Recently Played Cover Grid (deduplicated)
+            if matches!(self.home_filter, HomeFilter::All | HomeFilter::Tracks) {
+                ui.label(
+                    RichText::new("Escuchado recientemente")
+                        .size(19.0)
+                        .strong()
+                        .color(pal.text_primary),
+                );
+                ui.add_space(10.0);
+                if self.recent_tracks.is_empty() {
+                    ui.label(
+                        RichText::new("No hay historial reciente o está cargando...")
+                            .color(pal.text_secondary),
+                    );
+                } else {
+                    let mut seen = HashSet::new();
+                    let deduped: Vec<Track> = self
+                        .recent_tracks
+                        .iter()
+                        .filter(|t| seen.insert(t.uri.clone()))
+                        .cloned()
+                        .collect();
+                    self.render_track_card_grid(ui, &deduped, 10, ctx);
+                }
             }
         });
+    }
+
+    fn render_playlist_card_grid(
+        &mut self,
+        ui: &mut egui::Ui,
+        playlists: &[Playlist],
+        ctx: &egui::Context,
+    ) {
+        let pal = self.palette();
+        let avail_w = ui.available_width();
+        let cols = ((avail_w + 10.0) / 178.0).floor().max(1.0) as usize;
+
+        for row in playlists.chunks(cols) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                for pl in row {
+                    egui::Frame::none()
+                        .fill(pal.bg_card)
+                        .stroke(pal.card_stroke)
+                        .rounding(Rounding::same(10.0))
+                        .inner_margin(Margin::same(10.0))
+                        .show(ui, |ui| {
+                            ui.set_width(148.0);
+                            ui.vertical(|ui| {
+                                let cover_clicked = if let Some(url) = pl.cover_url() {
+                                    ui.add(
+                                        egui::Image::new(url)
+                                            .fit_to_exact_size(Vec2::splat(148.0))
+                                            .rounding(Rounding::same(6.0))
+                                            .sense(egui::Sense::click()),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                } else {
+                                    let (rect, resp) = ui.allocate_exact_size(
+                                        Vec2::splat(148.0),
+                                        egui::Sense::click(),
+                                    );
+                                    ui.painter().rect_filled(
+                                        rect,
+                                        Rounding::same(6.0),
+                                        pal.bg_hover,
+                                    );
+                                    ui.painter().text(
+                                        rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        "♪",
+                                        egui::FontId::proportional(42.0),
+                                        pal.text_secondary,
+                                    );
+                                    resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+                                };
+                                if cover_clicked {
+                                    self.open_playlist(pl.id.clone(), ctx);
+                                }
+                                ui.add_space(8.0);
+                                let title_resp = ui
+                                    .add(
+                                        egui::Label::new(
+                                            RichText::new(&pl.name)
+                                                .size(13.5)
+                                                .strong()
+                                                .color(pal.text_primary),
+                                        )
+                                        .truncate()
+                                        .sense(egui::Sense::click()),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                if title_resp.clicked() {
+                                    self.open_playlist(pl.id.clone(), ctx);
+                                }
+                                let sub = pl
+                                    .tracks
+                                    .as_ref()
+                                    .map(|t| format!("{} canciones", t.total))
+                                    .unwrap_or_else(|| "Playlist".to_string());
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(sub).size(11.5).color(pal.text_secondary),
+                                    )
+                                    .truncate(),
+                                );
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    let play_btn = egui::Button::new(
+                                        RichText::new("▶").size(12.0).color(BG_BLACK),
+                                    )
+                                    .fill(SPOTIFY_GREEN)
+                                    .rounding(Rounding::same(14.0))
+                                    .min_size(Vec2::splat(26.0));
+                                    if ui.add(play_btn).clicked() {
+                                        self.open_playlist(pl.id.clone(), ctx);
+                                        self.play_context(pl.uri.clone(), None, ctx);
+                                    }
+                                    if ui.small_button("Abrir").clicked() {
+                                        self.open_playlist(pl.id.clone(), ctx);
+                                    }
+                                });
+                            });
+                        });
+                }
+            });
+            ui.add_space(10.0);
+        }
+    }
+
+    fn render_track_card_grid(
+        &mut self,
+        ui: &mut egui::Ui,
+        tracks: &[Track],
+        max_items: usize,
+        ctx: &egui::Context,
+    ) {
+        let pal = self.palette();
+        let avail_w = ui.available_width();
+        let cols = ((avail_w + 10.0) / 178.0).floor().max(1.0) as usize;
+        let shown: Vec<(usize, Track)> = tracks
+            .iter()
+            .enumerate()
+            .take(max_items)
+            .map(|(i, t)| (i, t.clone()))
+            .collect();
+
+        for row in shown.chunks(cols) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                for (orig_idx, track) in row {
+                    egui::Frame::none()
+                        .fill(pal.bg_card)
+                        .stroke(pal.card_stroke)
+                        .rounding(Rounding::same(10.0))
+                        .inner_margin(Margin::same(10.0))
+                        .show(ui, |ui| {
+                            ui.set_width(148.0);
+                            ui.vertical(|ui| {
+                                if let Some(url) =
+                                    track.cover_url().or_else(|| track.cover_url_small())
+                                {
+                                    let img_resp = ui
+                                        .add(
+                                            egui::Image::new(url)
+                                                .fit_to_exact_size(Vec2::splat(148.0))
+                                                .rounding(Rounding::same(6.0))
+                                                .sense(egui::Sense::click()),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text("Reproducir");
+                                    if img_resp.clicked() {
+                                        self.play_tracks_smart(tracks, *orig_idx, None, ctx);
+                                    }
+                                }
+                                ui.add_space(8.0);
+                                let title_resp = ui
+                                    .add(
+                                        egui::Label::new(
+                                            RichText::new(&track.name)
+                                                .size(13.5)
+                                                .strong()
+                                                .color(pal.text_primary),
+                                        )
+                                        .truncate()
+                                        .sense(egui::Sense::drag()),
+                                    )
+                                    .on_hover_text("Arrastra a una playlist para añadir");
+                                if title_resp.drag_started() {
+                                    self.dragging_track = Some(track.clone());
+                                }
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(track.artist_names())
+                                            .size(11.5)
+                                            .color(pal.text_secondary),
+                                    )
+                                    .truncate(),
+                                );
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    let play_btn = egui::Button::new(
+                                        RichText::new("▶").size(12.0).color(BG_BLACK),
+                                    )
+                                    .fill(SPOTIFY_GREEN)
+                                    .rounding(Rounding::same(14.0))
+                                    .min_size(Vec2::splat(26.0));
+                                    if ui.add(play_btn).clicked() {
+                                        self.play_tracks_smart(tracks, *orig_idx, None, ctx);
+                                    }
+                                    if let Some(alb) = &track.album {
+                                        if alb.id.is_some() && ui.small_button("Álbum").clicked() {
+                                            self.fetch_album_tracks(alb.clone(), false, true, ctx);
+                                        }
+                                    }
+                                });
+                            });
+                        });
+                }
+            });
+            ui.add_space(10.0);
+        }
     }
 
     fn render_search(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -2145,11 +3278,28 @@ impl SpotiRustApp {
             ui.add(
                 egui::TextEdit::singleline(&mut self.liked_filter)
                     .hint_text("Filtrar por canción, artista o álbum...")
-                    .desired_width(300.0),
+                    .desired_width(280.0),
             );
             if !self.liked_filter.is_empty() && ui.small_button("✕").clicked() {
                 self.liked_filter.clear();
             }
+            ui.add_space(12.0);
+            ui.label(RichText::new("Ordenar:").size(12.5).color(pal.text_secondary));
+            egui::ComboBox::from_id_salt("liked_sort")
+                .selected_text(self.liked_sort.label())
+                .width(145.0)
+                .show_ui(ui, |ui| {
+                    for opt in [
+                        SortOrder::Original,
+                        SortOrder::TitleAsc,
+                        SortOrder::ArtistAsc,
+                        SortOrder::AlbumAsc,
+                        SortOrder::DurationAsc,
+                        SortOrder::DurationDesc,
+                    ] {
+                        ui.selectable_value(&mut self.liked_sort, opt, opt.label());
+                    }
+                });
         });
         ui.add_space(10.0);
 
@@ -2159,7 +3309,7 @@ impl SpotiRustApp {
             .unwrap_or(false);
 
         let filter_q = self.liked_filter.trim().to_lowercase();
-        let tracks: Vec<Track> = if filter_q.is_empty() {
+        let mut tracks: Vec<Track> = if filter_q.is_empty() {
             self.saved_tracks.clone()
         } else {
             self.saved_tracks
@@ -2172,6 +3322,7 @@ impl SpotiRustApp {
                 .cloned()
                 .collect()
         };
+        self.liked_sort.apply(&mut tracks);
 
         egui::ScrollArea::vertical().show(ui, |ui| {
             self.render_track_list(ui, &tracks, None, ctx);
@@ -2248,17 +3399,38 @@ impl SpotiRustApp {
             ui.add(
                 egui::TextEdit::singleline(&mut self.playlist_filter)
                     .hint_text("Filtrar en esta playlist...")
-                    .desired_width(280.0),
+                    .desired_width(260.0),
             );
             if !self.playlist_filter.is_empty() && ui.small_button("✕").clicked() {
                 self.playlist_filter.clear();
             }
+            ui.add_space(12.0);
+            ui.label(RichText::new("Ordenar:").size(12.5).color(pal.text_secondary));
+            egui::ComboBox::from_id_salt("playlist_sort")
+                .selected_text(self.playlist_sort.label())
+                .width(145.0)
+                .show_ui(ui, |ui| {
+                    for opt in [
+                        SortOrder::Original,
+                        SortOrder::TitleAsc,
+                        SortOrder::ArtistAsc,
+                        SortOrder::AlbumAsc,
+                        SortOrder::DurationAsc,
+                        SortOrder::DurationDesc,
+                    ] {
+                        ui.selectable_value(&mut self.playlist_sort, opt, opt.label());
+                    }
+                });
         });
         ui.add_space(10.0);
 
+        let pl_name_for_add = playlist
+            .as_ref()
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| "Playlist".to_string());
         let context_uri = playlist.map(|p| p.uri);
         let filter_q = self.playlist_filter.trim().to_lowercase();
-        let tracks: Vec<Track> = if filter_q.is_empty() {
+        let mut tracks: Vec<Track> = if filter_q.is_empty() {
             self.current_playlist_tracks.clone()
         } else {
             self.current_playlist_tracks
@@ -2271,8 +3443,164 @@ impl SpotiRustApp {
                 .cloned()
                 .collect()
         };
+        self.playlist_sort.apply(&mut tracks);
         egui::ScrollArea::vertical().show(ui, |ui| {
-            self.render_track_list(ui, &tracks, context_uri.as_deref(), ctx);
+            if tracks.is_empty() && filter_q.is_empty() {
+                ui.label(
+                    RichText::new("Esta playlist está vacía. Arrastra cualquier canción hacia esta playlist en la barra lateral para empezar.")
+                        .size(13.5)
+                        .color(pal.text_secondary),
+                );
+            } else {
+                self.render_track_list(ui, &tracks, context_uri.as_deref(), ctx);
+            }
+
+            // Recommended tracks section (shown whenever the playlist has at least 1 song)
+            if !self.current_playlist_tracks.is_empty() {
+                ui.add_space(22.0);
+                ui.separator();
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new("Recomendado")
+                                .size(19.0)
+                                .strong()
+                                .color(pal.text_primary),
+                        );
+                        ui.label(
+                            RichText::new("Basado en lo que hay en esta playlist")
+                                .size(12.5)
+                                .color(pal.text_secondary),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .button(RichText::new("↻ Actualizar").size(12.5))
+                            .clicked()
+                        {
+                            let seeds = self.current_playlist_tracks.clone();
+                            self.fetch_playlist_recommendations(
+                                playlist_id.to_string(),
+                                seeds,
+                                ctx,
+                            );
+                        }
+                    });
+                });
+                ui.add_space(10.0);
+
+                if self.loading_playlist_recs {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new("Buscando canciones recomendadas...")
+                                .color(pal.text_secondary),
+                        );
+                    });
+                } else {
+                    let recs = self.playlist_recs.clone();
+                    let total_row_width = ui.available_width().max(360.0);
+                    let inner_row_width = (total_row_width - 20.0).max(320.0);
+                    let right_col_width = 135.0_f32;
+                    for (rec_idx, rec) in recs.iter().enumerate() {
+                        egui::Frame::none()
+                            .fill(pal.bg_card)
+                            .stroke(pal.card_stroke)
+                            .rounding(Rounding::same(8.0))
+                            .inner_margin(Margin::symmetric(10.0, 6.0))
+                            .show(ui, |ui| {
+                                ui.set_width(inner_row_width);
+                                ui.set_max_width(inner_row_width);
+                                ui.horizontal(|ui| {
+                                    let has_cover = rec.cover_url_small().is_some();
+                                    let left_fixed = if has_cover { 48.0 } else { 4.0 };
+                                    let text_max_w =
+                                        (inner_row_width - left_fixed - right_col_width).max(110.0);
+
+                                    if let Some(cover) = rec.cover_url_small() {
+                                        ui.add(
+                                            egui::Image::new(cover)
+                                                .fit_to_exact_size(Vec2::splat(36.0))
+                                                .rounding(Rounding::same(4.0)),
+                                        );
+                                        ui.add_space(6.0);
+                                    }
+
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(text_max_w, 36.0),
+                                        egui::Layout::top_down(egui::Align::LEFT),
+                                        |ui| {
+                                            let clip = ui.clip_rect().intersect(ui.max_rect());
+                                            ui.set_clip_rect(clip);
+                                            ui.set_max_width(text_max_w);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&rec.name)
+                                                        .size(13.5)
+                                                        .strong()
+                                                        .color(pal.text_primary),
+                                                )
+                                                .truncate(),
+                                            );
+                                            ui.horizontal(|ui| {
+                                                self.render_clickable_artists(
+                                                    ui,
+                                                    &rec.artists,
+                                                    pal.text_secondary,
+                                                    12.0,
+                                                    ctx,
+                                                );
+                                                ui.label(
+                                                    RichText::new("•")
+                                                        .size(12.0)
+                                                        .color(pal.text_secondary),
+                                                );
+                                                self.render_clickable_album(
+                                                    ui,
+                                                    rec.album.as_ref(),
+                                                    pal.text_secondary,
+                                                    12.0,
+                                                    ctx,
+                                                );
+                                            });
+                                        },
+                                    );
+
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            let add_btn = egui::Button::new(
+                                                RichText::new("+ Añadir")
+                                                    .size(12.0)
+                                                    .strong()
+                                                    .color(BG_BLACK),
+                                            )
+                                            .fill(SPOTIFY_GREEN)
+                                            .rounding(Rounding::same(14.0));
+                                            if ui.add(add_btn).clicked() {
+                                                self.add_to_playlist_named(
+                                                    playlist_id.to_string(),
+                                                    pl_name_for_add.clone(),
+                                                    rec.clone(),
+                                                    ctx,
+                                                );
+                                            }
+                                            if ui
+                                                .small_button("▶")
+                                                .on_hover_text("Escuchar")
+                                                .clicked()
+                                            {
+                                                self.play_tracks_smart(&recs, rec_idx, None, ctx);
+                                            }
+                                        },
+                                    );
+                                });
+                            });
+                        ui.add_space(4.0);
+                    }
+                }
+            }
         });
     }
 
@@ -2608,6 +3936,7 @@ impl SpotiRustApp {
             // 1. Apariencia
             egui::Frame::none()
                 .fill(pal.bg_card)
+                .stroke(pal.card_stroke)
                 .rounding(Rounding::same(10.0))
                 .inner_margin(Margin::same(16.0))
                 .show(ui, |ui| {
@@ -2626,7 +3955,7 @@ impl SpotiRustApp {
                             .clicked()
                         {
                             self.settings.theme = ThemeMode::Dark;
-                            configure_theme(ctx, ThemeMode::Dark);
+                            configure_theme(ctx, &self.settings);
                             changed = true;
                         }
                         if ui
@@ -2634,7 +3963,185 @@ impl SpotiRustApp {
                             .clicked()
                         {
                             self.settings.theme = ThemeMode::Light;
-                            configure_theme(ctx, ThemeMode::Light);
+                            configure_theme(ctx, &self.settings);
+                            changed = true;
+                        }
+                        if ui
+                            .selectable_label(
+                                self.settings.theme == ThemeMode::LiquidGlass,
+                                "✦ Liquid Glass",
+                            )
+                            .clicked()
+                        {
+                            self.settings.theme = ThemeMode::LiquidGlass;
+                            configure_theme(ctx, &self.settings);
+                            changed = true;
+                        }
+                    });
+                    if self.settings.theme == ThemeMode::LiquidGlass {
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Opacidad del vidrio:").color(pal.text_secondary),
+                            );
+                            let mut pct = (self.settings.glass_opacity * 100.0).round();
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut pct, 15.0..=90.0)
+                                        .suffix("%")
+                                        .max_decimals(0),
+                                )
+                                .changed()
+                            {
+                                self.settings.glass_opacity = (pct / 100.0).clamp(0.15, 0.90);
+                                configure_theme(ctx, &self.settings);
+                                changed = true;
+                            }
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Intensidad de color:").color(pal.text_secondary),
+                            );
+                            let mut pct = (self.settings.glass_tint * 100.0).round();
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut pct, 0.0..=100.0)
+                                        .suffix("%")
+                                        .max_decimals(0),
+                                )
+                                .changed()
+                            {
+                                self.settings.glass_tint = (pct / 100.0).clamp(0.0, 1.0);
+                                changed = true;
+                            }
+                        });
+                    }
+                });
+
+            ui.add_space(12.0);
+
+            // 1b. Ecualizador y Transición suave
+            egui::Frame::none()
+                .fill(pal.bg_card)
+                .stroke(pal.card_stroke)
+                .rounding(Rounding::same(10.0))
+                .inner_margin(Margin::same(16.0))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width().min(620.0));
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Ecualizador (5 bandas) y Transiciones")
+                                .size(16.0)
+                                .strong()
+                                .color(pal.text_primary),
+                        );
+                        ui.add_space(12.0);
+                        if ui
+                            .checkbox(&mut self.settings.eq_enabled, "Activar EQ")
+                            .changed()
+                        {
+                            self.dsp_config
+                                .update_eq(self.settings.eq_enabled, self.settings.eq_bands_db);
+                            changed = true;
+                        }
+                    });
+                    ui.add_space(8.0);
+
+                    // Presets
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Presets:").color(pal.text_secondary));
+                        for (preset_name, bands) in EQ_PRESETS {
+                            if ui.small_button(preset_name).clicked() {
+                                self.settings.eq_bands_db = bands;
+                                self.settings.eq_enabled = preset_name != "Plano";
+                                self.dsp_config
+                                    .update_eq(self.settings.eq_enabled, self.settings.eq_bands_db);
+                                changed = true;
+                            }
+                        }
+                    });
+                    ui.add_space(10.0);
+
+                    // 5 EQ Sliders
+                    let mut eq_moved = false;
+                    for i in 0..5 {
+                        ui.horizontal(|ui| {
+                            ui.add_sized(
+                                [62.0, 18.0],
+                                egui::Label::new(
+                                    RichText::new(EQ_BAND_LABELS[i])
+                                        .size(12.5)
+                                        .color(pal.text_secondary),
+                                ),
+                            );
+                            let slider =
+                                egui::Slider::new(&mut self.settings.eq_bands_db[i], -12.0..=12.0)
+                                    .suffix(" dB")
+                                    .step_by(0.5);
+                            if ui.add_enabled(self.settings.eq_enabled, slider).changed() {
+                                eq_moved = true;
+                            }
+                        });
+                    }
+                    if eq_moved {
+                        self.dsp_config
+                            .update_eq(self.settings.eq_enabled, self.settings.eq_bands_db);
+                        changed = true;
+                    }
+
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+
+                    // Smooth Fade-in / Fade-out
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Transición suave (Fade-in / Fade-out):")
+                                .color(pal.text_secondary),
+                        );
+                        let fade_slider =
+                            egui::Slider::new(&mut self.settings.fade_secs, 0.0..=6.0)
+                                .suffix(" s")
+                                .step_by(0.5);
+                        if ui.add(fade_slider).changed() {
+                            self.dsp_config.update_fade(self.settings.fade_secs);
+                            changed = true;
+                        }
+                    });
+
+                    ui.add_space(6.0);
+
+                    // Karaoke / Vocal reduction (Mid/Side DSP)
+                    ui.horizontal(|ui| {
+                        if ui
+                            .checkbox(
+                                &mut self.settings.karaoke_enabled,
+                                "Modo Karaoke (reducir voz):",
+                            )
+                            .changed()
+                        {
+                            self.dsp_config.update_karaoke(
+                                self.settings.karaoke_enabled,
+                                self.settings.karaoke_strength,
+                            );
+                            changed = true;
+                        }
+                        let mut pct = (self.settings.karaoke_strength * 100.0).round();
+                        if ui
+                            .add_enabled(
+                                self.settings.karaoke_enabled,
+                                egui::Slider::new(&mut pct, 0.0..=100.0)
+                                    .suffix("%")
+                                    .max_decimals(0),
+                            )
+                            .changed()
+                        {
+                            self.settings.karaoke_strength = (pct / 100.0).clamp(0.0, 1.0);
+                            self.dsp_config.update_karaoke(
+                                self.settings.karaoke_enabled,
+                                self.settings.karaoke_strength,
+                            );
                             changed = true;
                         }
                     });
@@ -2645,6 +4152,7 @@ impl SpotiRustApp {
             // 2. Calidad de Audio (librespot)
             egui::Frame::none()
                 .fill(pal.bg_card)
+                .stroke(pal.card_stroke)
                 .rounding(Rounding::same(10.0))
                 .inner_margin(Margin::same(16.0))
                 .show(ui, |ui| {
@@ -2848,18 +4356,65 @@ impl SpotiRustApp {
                 ui.label(
                     RichText::new(track.album_name())
                         .size(13.0)
-                        .color(Color32::from_rgb(130, 130, 130)),
+                        .color(pal.text_secondary),
                 );
             });
 
             // Right: Synced / Plain Lyrics
             cols[1].vertical(|ui| {
-                ui.label(
-                    RichText::new("Letra")
-                        .size(22.0)
-                        .strong()
-                        .color(pal.text_primary),
-                );
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Letra")
+                            .size(22.0)
+                            .strong()
+                            .color(pal.text_primary),
+                    );
+                    ui.add_space(14.0);
+                    let k_on = self.settings.karaoke_enabled;
+                    let k_btn = egui::Button::new(
+                        RichText::new(if k_on { "🎤 Karaoke ON" } else { "🎤 Karaoke" })
+                            .size(12.5)
+                            .strong()
+                            .color(if k_on { Color32::BLACK } else { pal.text_primary }),
+                    )
+                    .fill(if k_on { SPOTIFY_GREEN } else { pal.bg_card })
+                    .stroke(pal.card_stroke)
+                    .rounding(Rounding::same(14.0));
+                    if ui
+                        .add(k_btn)
+                        .on_hover_text("Atenúa la voz principal en tiempo real (DSP Mid/Side)")
+                        .clicked()
+                    {
+                        self.settings.karaoke_enabled = !self.settings.karaoke_enabled;
+                        self.dsp_config.update_karaoke(
+                            self.settings.karaoke_enabled,
+                            self.settings.karaoke_strength,
+                        );
+                        settings::save_settings(&self.settings);
+                    }
+                    if self.settings.karaoke_enabled {
+                        ui.add_space(6.0);
+                        ui.spacing_mut().slider_width = 110.0;
+                        let mut pct = (self.settings.karaoke_strength * 100.0).round();
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut pct, 0.0..=100.0)
+                                    .suffix("%")
+                                    .max_decimals(0)
+                                    .trailing_fill(true),
+                            )
+                            .on_hover_text("Intensidad de reducción vocal")
+                            .changed()
+                        {
+                            self.settings.karaoke_strength = (pct / 100.0).clamp(0.0, 1.0);
+                            self.dsp_config.update_karaoke(
+                                self.settings.karaoke_enabled,
+                                self.settings.karaoke_strength,
+                            );
+                            settings::save_settings(&self.settings);
+                        }
+                    }
+                });
                 ui.add_space(10.0);
 
                 if self.lyrics_loading {
@@ -2892,7 +4447,9 @@ impl SpotiRustApp {
                     None
                 };
 
-                egui::ScrollArea::vertical().show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt(("lyrics_scroll", &track.uri))
+                    .show(ui, |ui| {
                     ui.add_space(12.0);
                     for (idx, line) in lyrics_data.lines.iter().enumerate() {
                         let is_active = active_idx == Some(idx);
@@ -2900,7 +4457,8 @@ impl SpotiRustApp {
 
                         let active_green = match self.settings.theme {
                             ThemeMode::Dark => SPOTIFY_GREEN,
-                            ThemeMode::Light => Color32::from_rgb(20, 148, 66),
+                            ThemeMode::Light => Color32::from_rgb(16, 138, 60),
+                            ThemeMode::LiquidGlass => Color32::from_rgb(110, 255, 165),
                         };
                         let (text_col, font_size) = if is_active {
                             (active_green, 20.0)
@@ -3025,22 +4583,59 @@ impl SpotiRustApp {
             .map(|t| t.uri.clone())
             .unwrap_or_default();
 
+        let total_row_width = ui.available_width().max(360.0);
+        let inner_row_width = (total_row_width - 20.0).max(320.0);
+        let right_col_width = 185.0_f32;
+
         for (idx, track) in tracks.iter().enumerate() {
             let is_current = track.uri == current_uri;
             let row_bg = if is_current { pal.bg_hover } else { pal.bg_card };
 
-            egui::Frame::none()
+            let frame_resp = egui::Frame::none()
                 .fill(row_bg)
-                .rounding(Rounding::same(6.0))
+                .stroke(pal.card_stroke)
+                .rounding(Rounding::same(8.0))
                 .inner_margin(Margin::symmetric(10.0, 6.0))
                 .show(ui, |ui| {
+                    ui.set_width(inner_row_width);
+                    ui.set_max_width(inner_row_width);
                     ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(format!("{:>2}", idx + 1))
-                                .size(12.0)
-                                .color(if is_current { SPOTIFY_GREEN } else { pal.text_secondary }),
+                        let has_cover = track.cover_url_small().is_some();
+                        let left_fixed = if has_cover { 96.0 } else { 50.0 };
+                        let text_max_w = (inner_row_width - left_fixed - right_col_width).max(110.0);
+
+                        let grip_resp = ui
+                            .add_sized(
+                                [14.0, 38.0],
+                                egui::Label::new(
+                                    RichText::new("⋮⋮")
+                                        .size(12.0)
+                                        .color(pal.text_secondary),
+                                )
+                                .sense(egui::Sense::drag()),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::Grab)
+                            .on_hover_text("Arrastra a una playlist para añadir");
+                        if grip_resp.drag_started() {
+                            self.dragging_track = Some(track.clone());
+                        }
+
+                        let idx_resp = ui.add_sized(
+                            [24.0, 38.0],
+                            egui::Label::new(
+                                RichText::new(format!("{:>2}", idx + 1))
+                                    .size(12.0)
+                                    .color(if is_current {
+                                        SPOTIFY_GREEN
+                                    } else {
+                                        pal.text_secondary
+                                    }),
+                            )
+                            .sense(egui::Sense::drag()),
                         );
-                        ui.add_space(6.0);
+                        if idx_resp.drag_started() {
+                            self.dragging_track = Some(track.clone());
+                        }
 
                         if let Some(cover) = track.cover_url_small() {
                             let img_resp = ui.add(
@@ -3059,24 +4654,53 @@ impl SpotiRustApp {
                                     }
                                 }
                             }
+                            ui.add_space(6.0);
                         }
-                        ui.add_space(6.0);
 
-                        ui.vertical(|ui| {
-                            let title_col = if is_current { SPOTIFY_GREEN } else { pal.text_primary };
-                            ui.label(RichText::new(&track.name).size(14.0).strong().color(title_col));
-                            ui.horizontal(|ui| {
-                                self.render_clickable_artists(ui, &track.artists, pal.text_secondary, 12.0, ctx);
-                                ui.label(RichText::new("•").size(12.0).color(pal.text_secondary));
-                                self.render_clickable_album(
-                                    ui,
-                                    track.album.as_ref(),
-                                    pal.text_secondary,
-                                    12.0,
-                                    ctx,
+                        // Clip title + artists + album strictly to text_max_w so long names never push action buttons off-screen
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(text_max_w, 38.0),
+                            egui::Layout::top_down(egui::Align::LEFT),
+                            |ui| {
+                                let clip = ui.clip_rect().intersect(ui.max_rect());
+                                ui.set_clip_rect(clip);
+                                ui.set_max_width(text_max_w);
+                                let title_col =
+                                    if is_current { SPOTIFY_GREEN } else { pal.text_primary };
+                                let title_resp = ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&track.name)
+                                            .size(14.0)
+                                            .strong()
+                                            .color(title_col),
+                                    )
+                                    .truncate()
+                                    .sense(egui::Sense::drag()),
                                 );
-                            });
-                        });
+                                if title_resp.drag_started() {
+                                    self.dragging_track = Some(track.clone());
+                                }
+                                ui.horizontal(|ui| {
+                                    self.render_clickable_artists(
+                                        ui,
+                                        &track.artists,
+                                        pal.text_secondary,
+                                        12.0,
+                                        ctx,
+                                    );
+                                    ui.label(
+                                        RichText::new("•").size(12.0).color(pal.text_secondary),
+                                    );
+                                    self.render_clickable_album(
+                                        ui,
+                                        track.album.as_ref(),
+                                        pal.text_secondary,
+                                        12.0,
+                                        ctx,
+                                    );
+                                });
+                            },
+                        );
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.small_button("▶").on_hover_text("Reproducir").clicked() {
@@ -3087,6 +4711,13 @@ impl SpotiRustApp {
                                 if ui.button("Añadir a la cola").clicked() {
                                     self.add_track_to_queue_smart(track, ctx);
                                     ui.close_menu();
+                                }
+                                if let Some(url) = track_share_url(track) {
+                                    if ui.button("Compartir (copiar enlace)").clicked() {
+                                        ctx.copy_text(url.clone());
+                                        self.set_status(format!("Enlace copiado: {url}"), false);
+                                        ui.close_menu();
+                                    }
                                 }
                                 if ui.button("Ir a Radio de la canción").clicked() {
                                     let art_id = track.artists.first().and_then(|a| a.id.clone());
@@ -3108,7 +4739,12 @@ impl SpotiRustApp {
                                     let pls = self.playlists.clone();
                                     for pl in pls {
                                         if ui.button(&pl.name).clicked() {
-                                            self.add_to_playlist(pl.id, track.uri.clone(), ctx);
+                                            self.add_to_playlist_named(
+                                                pl.id,
+                                                pl.name,
+                                                track.clone(),
+                                                ctx,
+                                            );
                                             ui.close_menu();
                                         }
                                     }
@@ -3153,6 +4789,17 @@ impl SpotiRustApp {
                         });
                     });
                 });
+            // Restrict drag hit-box to the left/middle area, strictly excluding the right-side action buttons
+            let mut drag_rect = frame_resp.response.rect;
+            drag_rect.max.x = (drag_rect.max.x - right_col_width - 14.0).max(drag_rect.min.x);
+            let row_drag = ui.interact(
+                drag_rect,
+                ui.make_persistent_id(("track_row_drag", idx, &track.uri)),
+                egui::Sense::drag(),
+            );
+            if row_drag.drag_started() {
+                self.dragging_track = Some(track.clone());
+            }
             ui.add_space(4.0);
         }
     }
@@ -3196,36 +4843,45 @@ impl SpotiRustApp {
         ui.allocate_ui_at_rect(left_rect, |ui| {
             ui.set_clip_rect(left_rect);
             ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
                 if let Some(track) = &current_track {
                     if let Some(cover) = track.cover_url_small() {
-                        let img_resp = ui.add(
-                            egui::Image::new(cover)
-                                .fit_to_exact_size(Vec2::splat(54.0))
-                                .rounding(Rounding::same(4.0))
-                                .sense(egui::Sense::click()),
-                        );
-                        if img_resp
-                            .on_hover_text("Ver portada y letra")
-                            .clicked()
-                        {
+                        let img_resp = ui
+                            .add(
+                                egui::Image::new(cover)
+                                    .fit_to_exact_size(Vec2::splat(54.0))
+                                    .rounding(Rounding::same(4.0))
+                                    .sense(egui::Sense::click_and_drag()),
+                            )
+                            .on_hover_text("Clic: ver letra • Arrastrar: añadir a playlist");
+                        if img_resp.drag_started() {
+                            self.dragging_track = Some(track.clone());
+                        } else if img_resp.clicked() {
                             self.ensure_lyrics_for_current(ctx);
                             self.current_view = View::Lyrics;
                         }
-                        ui.add_space(8.0);
+                        ui.add_space(4.0);
                     }
-                    let text_w = (side_w - 102.0).max(80.0);
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(text_w, 44.0),
-                        egui::Layout::top_down(egui::Align::Min),
+                    let text_w = (side_w - 110.0).max(70.0);
+                    let (text_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(text_w, 44.0), egui::Sense::hover());
+                    ui.allocate_new_ui(
+                        egui::UiBuilder::new()
+                            .max_rect(text_rect)
+                            .layout(egui::Layout::top_down(egui::Align::Min)),
                         |ui| {
+                            ui.set_clip_rect(ui.clip_rect().intersect(text_rect));
+                            ui.set_max_width(text_w);
                             let title_resp = ui.add(
                                 egui::Label::new(
                                     RichText::new(&track.name).strong().color(pal.text_primary),
                                 )
                                 .truncate()
-                                .sense(egui::Sense::click()),
+                                .sense(egui::Sense::click_and_drag()),
                             );
-                            if let Some(alb) = &track.album {
+                            if title_resp.drag_started() {
+                                self.dragging_track = Some(track.clone());
+                            } else if let Some(alb) = &track.album {
                                 if alb.id.is_some() {
                                     if title_resp.hovered() {
                                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -3261,8 +4917,8 @@ impl SpotiRustApp {
                             .color(heart_col),
                     )
                     .frame(false)
-                    .min_size(Vec2::splat(26.0));
-                    if ui.add(heart_btn).clicked() {
+                    .min_size(Vec2::splat(24.0));
+                    if ui.add(heart_btn).on_hover_text("Me gusta").clicked() {
                         self.toggle_like(track, ctx);
                     }
                 } else {
@@ -3319,13 +4975,23 @@ impl SpotiRustApp {
                         }
 
                         let play_label = if is_playing { "⏸" } else { "▶" };
+                        let (play_fill, play_fg, play_stroke) = match self.settings.theme {
+                            ThemeMode::LiquidGlass => (
+                                pal.bg_hover,
+                                pal.text_primary,
+                                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 55)),
+                            ),
+                            ThemeMode::Dark => (pal.text_primary, Color32::from_rgb(18, 18, 18), Stroke::NONE),
+                            ThemeMode::Light => (pal.text_primary, Color32::WHITE, Stroke::NONE),
+                        };
                         let play_btn = egui::Button::new(
                             RichText::new(play_label)
                                 .size(17.0)
                                 .strong()
-                                .color(pal.bg_main),
+                                .color(play_fg),
                         )
-                        .fill(pal.text_primary)
+                        .fill(play_fill)
+                        .stroke(play_stroke)
                         .rounding(Rounding::same(18.0))
                         .min_size(Vec2::splat(36.0));
                         if ui.add(play_btn).clicked() {
@@ -3541,6 +5207,85 @@ impl SpotiRustApp {
                             self.current_view = View::Lyrics;
                         }
                     }
+
+                    if let Some(track) = &current_track {
+                        ui.scope(|ui| {
+                            let v = ui.visuals_mut();
+                            v.widgets.inactive.weak_bg_fill = pal.bg_hover;
+                            v.widgets.inactive.bg_fill = pal.bg_hover;
+                            v.widgets.hovered.weak_bg_fill = pal.bg_hover;
+                            v.widgets.open.weak_bg_fill = pal.bg_hover;
+                            ui.menu_button(
+                                RichText::new("⋯").size(15.0).color(pal.text_primary),
+                                |ui| {
+                                    ui.menu_button("Añadir a playlist", |ui| {
+                                        let pls = self.playlists.clone();
+                                        if pls.is_empty() {
+                                            ui.label("Sin playlists");
+                                        } else {
+                                            for pl in pls {
+                                                if ui.button(&pl.name).clicked() {
+                                                    self.add_to_playlist_named(
+                                                        pl.id,
+                                                        pl.name,
+                                                        track.clone(),
+                                                        ctx,
+                                                    );
+                                                    ui.close_menu();
+                                                }
+                                            }
+                                        }
+                                    });
+                                    if let Some(url) = track_share_url(track) {
+                                        if ui.button("Compartir (copiar enlace)").clicked() {
+                                            ctx.copy_text(url.clone());
+                                            self.set_status(
+                                                format!("Enlace copiado: {url}"),
+                                                false,
+                                            );
+                                            ui.close_menu();
+                                        }
+                                    }
+                                    ui.separator();
+                                    if ui.button("Añadir a la cola").clicked() {
+                                        self.add_track_to_queue_smart(track, ctx);
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Ir a Radio de la canción").clicked() {
+                                        let art_id =
+                                            track.artists.first().and_then(|a| a.id.clone());
+                                        let art_name = track
+                                            .artists
+                                            .first()
+                                            .map(|a| a.name.clone())
+                                            .unwrap_or_else(|| track.name.clone());
+                                        self.start_radio_for_seed(
+                                            art_id,
+                                            art_name,
+                                            Some(track.uri.clone()),
+                                            true,
+                                            ctx,
+                                        );
+                                        ui.close_menu();
+                                    }
+                                    if let Some(alb) = &track.album {
+                                        if alb.id.is_some() && ui.button("Ir al álbum").clicked() {
+                                            self.fetch_album_tracks(alb.clone(), false, true, ctx);
+                                            ui.close_menu();
+                                        }
+                                    }
+                                    if let Some(first_art) = track.artists.first() {
+                                        if let Some(art_id) = &first_art.id {
+                                            if ui.button("Ir al artista").clicked() {
+                                                self.open_artist(art_id.clone(), ctx);
+                                                ui.close_menu();
+                                            }
+                                        }
+                                    }
+                                },
+                            );
+                        });
+                    }
             });
         });
     }
@@ -3573,7 +5318,7 @@ impl SpotiRustApp {
 
 }
 
-fn configure_theme(ctx: &egui::Context, mode: ThemeMode) {
+fn configure_theme(ctx: &egui::Context, settings: &AppSettings) {
     let mut fonts = egui::FontDefinitions::default();
 
     #[cfg(target_os = "windows")]
@@ -3600,14 +5345,37 @@ fn configure_theme(ctx: &egui::Context, mode: ThemeMode) {
     }
     ctx.set_fonts(fonts);
 
-    let pal = Palette::from_theme(mode);
-    let mut visuals = match mode {
+    ctx.set_theme(match settings.theme {
+        ThemeMode::Light => egui::ThemePreference::Light,
+        ThemeMode::Dark | ThemeMode::LiquidGlass => egui::ThemePreference::Dark,
+    });
+    let pal = Palette::from_settings(settings);
+    let mut visuals = match settings.theme {
         ThemeMode::Dark => egui::Visuals::dark(),
         ThemeMode::Light => {
             let mut v = egui::Visuals::light();
             v.extreme_bg_color = Color32::from_rgb(236, 238, 242);
             v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(200, 205, 214));
             v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(160, 168, 180));
+            v
+        }
+        ThemeMode::LiquidGlass => {
+            let mut v = egui::Visuals::dark();
+            v.extreme_bg_color = Color32::from_rgba_unmultiplied(8, 10, 16, 175);
+            v.widgets.inactive.weak_bg_fill = pal.bg_hover;
+            v.widgets.hovered.weak_bg_fill = Color32::from_rgba_unmultiplied(44, 52, 70, 235);
+            v.widgets.open.weak_bg_fill = pal.bg_hover;
+            v.widgets.open.bg_fill = pal.bg_hover;
+            v.widgets.inactive.bg_stroke = Stroke::NONE;
+            v.widgets.hovered.bg_stroke =
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 65));
+            v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, pal.text_primary);
+            v.widgets.inactive.fg_stroke =
+                Stroke::new(1.0_f32, Color32::from_rgb(232, 237, 246));
+            v.widgets.hovered.fg_stroke = Stroke::new(1.5_f32, Color32::WHITE);
+            v.widgets.active.fg_stroke = Stroke::new(1.5_f32, Color32::WHITE);
+            v.widgets.open.fg_stroke = Stroke::new(1.5_f32, Color32::WHITE);
+            v.window_rounding = Rounding::same(12.0);
             v
         }
     };
@@ -3618,4 +5386,126 @@ fn configure_theme(ctx: &egui::Context, mode: ThemeMode) {
     visuals.widgets.active.bg_fill = SPOTIFY_GREEN;
     visuals.selection.bg_fill = SPOTIFY_GREEN;
     ctx.set_visuals(visuals);
+}
+
+fn extract_dominant_colors(bytes: &[u8]) -> Option<[Color32; 3]> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let small = img.resize_exact(24, 24, image::imageops::FilterType::Triangle).to_rgb8();
+
+    let mut sums = [(0u64, 0u64, 0u64, 0u64); 3];
+    for (x, y, px) in small.enumerate_pixels() {
+        let [r, g, b] = px.0;
+        let max_c = r.max(g).max(b) as i32;
+        let min_c = r.min(g).min(b) as i32;
+        let sat = max_c - min_c;
+        // Weight vibrant pixels more heavily
+        let weight = (1 + sat / 10) as u64;
+        let bucket = if y < 12 && x < 12 {
+            0
+        } else if y < 12 {
+            1
+        } else {
+            2
+        };
+        sums[bucket].0 += r as u64 * weight;
+        sums[bucket].1 += g as u64 * weight;
+        sums[bucket].2 += b as u64 * weight;
+        sums[bucket].3 += weight;
+    }
+
+    let mut out = [Color32::from_rgb(20, 45, 70); 3];
+    for i in 0..3 {
+        let (sr, sg, sb, sw) = sums[i];
+        if sw > 0 {
+            // Keep ambient colors rich and moody (never blinding white or pitch black)
+            let r = ((sr / sw) as f32 * 0.58).clamp(16.0, 148.0) as u8;
+            let g = ((sg / sw) as f32 * 0.58).clamp(16.0, 148.0) as u8;
+            let b = ((sb / sw) as f32 * 0.58).clamp(22.0, 158.0) as u8;
+            out[i] = Color32::from_rgb(r, g, b);
+        }
+    }
+    Some(out)
+}
+
+fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let step = |x: u8, y: u8| -> u8 {
+        let xf = x as f32;
+        let yf = y as f32;
+        let diff = yf - xf;
+        if diff.abs() < 1.0 {
+            y
+        } else {
+            (xf + diff * t).round().clamp(0.0, 255.0) as u8
+        }
+    };
+    Color32::from_rgb(step(a.r(), b.r()), step(a.g(), b.g()), step(a.b(), b.b()))
+}
+
+fn paint_ambient_gradient(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    colors: [Color32; 3],
+    is_light: bool,
+    tint: f32,
+) {
+    let tint = tint.clamp(0.0, 1.0);
+    let dark_base = Color32::from_rgb(10, 13, 20);
+    let tune = |c: Color32| -> Color32 {
+        if is_light {
+            // Soft pastel glass tint on white background
+            Color32::from_rgb(
+                (215 + (c.r() as u16 / 5)).min(250) as u8,
+                (215 + (c.g() as u16 / 5)).min(250) as u8,
+                (220 + (c.b() as u16 / 5)).min(252) as u8,
+            )
+        } else {
+            lerp_color(dark_base, c, tint)
+        }
+    };
+
+    let c_tl = tune(colors[0]);
+    let c_tr = tune(colors[1]);
+    let c_br = tune(colors[2]);
+    let c_bl = if is_light {
+        Color32::from_rgb(245, 247, 252)
+    } else {
+        let corner = Color32::from_rgb(
+            (colors[0].r() / 2).max(12),
+            (colors[2].g() / 2).max(14),
+            (colors[1].b() / 2).max(20),
+        );
+        lerp_color(dark_base, corner, tint)
+    };
+
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(rect.left_top(), c_tl);
+    mesh.colored_vertex(rect.right_top(), c_tr);
+    mesh.colored_vertex(rect.right_bottom(), c_br);
+    mesh.colored_vertex(rect.left_bottom(), c_bl);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+fn track_dedup_key(t: &Track) -> (String, String) {
+    let title = t.name.trim().to_lowercase();
+    let artist = t
+        .artists
+        .first()
+        .map(|a| a.name.trim().to_lowercase())
+        .unwrap_or_default();
+    (title, artist)
+}
+
+fn track_share_url(track: &Track) -> Option<String> {
+    if let Some(id) = &track.id {
+        if !id.is_empty() {
+            return Some(format!("https://open.spotify.com/track/{id}"));
+        }
+    }
+    track
+        .uri
+        .strip_prefix("spotify:track:")
+        .filter(|id| !id.is_empty())
+        .map(|id| format!("https://open.spotify.com/track/{id}"))
 }

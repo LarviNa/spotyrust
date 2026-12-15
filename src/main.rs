@@ -2,6 +2,7 @@
 
 mod api;
 mod auth;
+mod dsp;
 mod lyrics;
 mod models;
 mod os_integration;

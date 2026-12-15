@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 use url::Url;
 
-pub const DEFAULT_CLIENT_ID: &str = "55829af91221492aaa708b4177b40a9c";
+pub const DEFAULT_CLIENT_ID: &str = "c8c20040f9f44388817d65ec46439427";
 pub const REDIRECT_URI: &str = "http://127.0.0.1:8888/callback";
 
 const SCOPES: &[&str] = &[
