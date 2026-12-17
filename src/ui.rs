@@ -305,6 +305,8 @@ pub struct SpotiRustApp {
     local_player_connecting: bool,
     use_local_player: bool,
     playing_from_liked: bool,
+    pending_restore_state: Option<(crate::player::SavedPlayerState, bool)>,
+    last_session_check: Instant,
     dsp_config: SharedDspConfig,
     autoplay_tx: mpsc::UnboundedSender<Track>,
     autoplay_rx: mpsc::UnboundedReceiver<Track>,
@@ -327,6 +329,9 @@ impl SpotiRustApp {
         rt: Arc<Runtime>,
         instance_listener: Option<std::net::TcpListener>,
     ) -> Self {
+        cc.egui_ctx.add_bytes_loader(Arc::new(
+            crate::image_loader::ReqwestBytesLoader::new(rt.handle().clone()),
+        ));
         egui_extras::install_image_loaders(&cc.egui_ctx);
         let loaded_settings = settings::load_settings();
         configure_theme(&cc.egui_ctx, &loaded_settings);
@@ -409,6 +414,8 @@ impl SpotiRustApp {
             local_player_connecting: false,
             use_local_player: true,
             playing_from_liked: false,
+            pending_restore_state: None,
+            last_session_check: Instant::now(),
             dsp_config,
             autoplay_tx,
             autoplay_rx,
@@ -548,6 +555,30 @@ impl SpotiRustApp {
         self.local_player = None;
         self.local_player_connecting = false;
         self.connect_local_player(ctx);
+    }
+
+    fn ensure_local_player_alive(
+        &mut self,
+        auto_play_on_restore: bool,
+        ctx: &egui::Context,
+    ) -> bool {
+        if let Some(lp) = &self.local_player {
+            if !lp.is_session_invalid() {
+                return true;
+            }
+            let saved = lp.snapshot_state();
+            self.pending_restore_state = Some((saved, auto_play_on_restore));
+            self.set_status(
+                "Sesión de audio inactiva, reconectando automáticamente...".to_string(),
+                false,
+            );
+            self.restart_local_player(ctx);
+            return false;
+        }
+        if !self.local_player_connecting {
+            self.connect_local_player(ctx);
+        }
+        false
     }
 
     fn set_status(&mut self, msg: String, is_error: bool) {
@@ -1249,16 +1280,46 @@ impl SpotiRustApp {
         ctx: &egui::Context,
     ) {
         if self.use_local_player {
-            if let Some(lp) = &self.local_player {
-                self.playing_from_liked = self.current_view == View::LikedSongs;
-                if let Err(e) = lp.play_tracks(tracks.to_vec(), start_idx) {
-                    self.set_status(e, true);
+            if self.ensure_local_player_alive(false, ctx) {
+                if let Some(lp) = &self.local_player {
+                    self.playing_from_liked = self.current_view == View::LikedSongs;
+                    if let Err(e) = lp.play_tracks(tracks.to_vec(), start_idx) {
+                        self.set_status(e, true);
+                    }
                 }
-                return;
-            } else if self.local_player_connecting {
-                self.set_status("Conectando motor de audio local, intenta en un segundo...".to_string(), false);
-                return;
+            } else {
+                self.playing_from_liked = self.current_view == View::LikedSongs;
+                let vol = self
+                    .pending_restore_state
+                    .as_ref()
+                    .map(|(s, _)| s.volume_percent)
+                    .unwrap_or(self.volume_slider as u32);
+                self.pending_restore_state = Some((
+                    crate::player::SavedPlayerState {
+                        queue: tracks.to_vec(),
+                        current_index: start_idx.min(tracks.len().saturating_sub(1)),
+                        progress_ms: 0,
+                        shuffle: self
+                            .playback
+                            .as_ref()
+                            .map(|p| p.shuffle_state)
+                            .unwrap_or(false),
+                        autoplay: self.settings.autoplay,
+                        repeat_state: self
+                            .playback
+                            .as_ref()
+                            .map(|p| p.repeat_state.clone())
+                            .unwrap_or_else(|| "off".to_string()),
+                        volume_percent: vol,
+                    },
+                    true,
+                ));
+                self.set_status(
+                    "Reconectando motor de audio, reproduciendo en un segundo...".to_string(),
+                    false,
+                );
             }
+            return;
         }
         self.playing_from_liked = false;
 
@@ -1494,6 +1555,9 @@ impl SpotiRustApp {
                     self.local_player_connecting = false;
                     match res {
                         Ok(lp) => {
+                            if let Some((saved, auto_play)) = self.pending_restore_state.take() {
+                                let _ = lp.restore_state(saved, auto_play);
+                            }
                             self.local_player = Some(lp);
                             self.use_local_player = true;
                             self.set_status(
@@ -1502,6 +1566,7 @@ impl SpotiRustApp {
                             );
                         }
                         Err(e) => {
+                            self.pending_restore_state = None;
                             self.use_local_player = false;
                             self.set_status(format!("Motor de audio local no disponible ({e}). Usando Spotify Connect."), true);
                         }
@@ -1731,10 +1796,12 @@ impl SpotiRustApp {
     fn toggle_play_pause(&mut self, ctx: &egui::Context) {
         let is_playing = self.playback.as_ref().map(|p| p.is_playing).unwrap_or(false);
         if self.use_local_player {
-            if let Some(lp) = &self.local_player {
-                if is_playing {
+            if is_playing {
+                if let Some(lp) = &self.local_player {
                     lp.pause();
-                } else {
+                }
+            } else if self.ensure_local_player_alive(true, ctx) {
+                if let Some(lp) = &self.local_player {
                     lp.resume();
                 }
             }
@@ -1908,6 +1975,14 @@ impl eframe::App for SpotiRustApp {
         self.last_progress_tick = now;
 
         if self.use_local_player {
+            if self.last_session_check.elapsed().as_secs() >= 5 {
+                self.last_session_check = now;
+                if let Some(lp) = &self.local_player {
+                    if lp.is_session_invalid() {
+                        self.ensure_local_player_alive(false, ctx);
+                    }
+                }
+            }
             if let Some(lp) = &self.local_player {
                 let state = lp.playback_state();
                 if !self.is_dragging_seek {
@@ -4638,12 +4713,18 @@ impl SpotiRustApp {
                         }
 
                         if let Some(cover) = track.cover_url_small() {
-                            let img_resp = ui.add(
-                                egui::Image::new(cover)
-                                    .fit_to_exact_size(Vec2::splat(38.0))
-                                    .rounding(Rounding::same(4.0))
-                                    .sense(egui::Sense::click()),
+                            let (cover_rect, img_resp) = ui.allocate_exact_size(
+                                Vec2::splat(38.0),
+                                egui::Sense::click(),
                             );
+                            if ui.is_rect_visible(cover_rect) {
+                                ui.put(
+                                    cover_rect,
+                                    egui::Image::new(cover)
+                                        .fit_to_exact_size(Vec2::splat(38.0))
+                                        .rounding(Rounding::same(4.0)),
+                                );
+                            }
                             if let Some(alb) = &track.album {
                                 if alb.id.is_some() {
                                     if img_resp.hovered() {
@@ -4996,10 +5077,12 @@ impl SpotiRustApp {
                         .min_size(Vec2::splat(36.0));
                         if ui.add(play_btn).clicked() {
                             if self.use_local_player {
-                                if let Some(lp) = &self.local_player {
-                                    if is_playing {
+                                if is_playing {
+                                    if let Some(lp) = &self.local_player {
                                         lp.pause();
-                                    } else {
+                                    }
+                                } else if self.ensure_local_player_alive(true, ctx) {
+                                    if let Some(lp) = &self.local_player {
                                         lp.resume();
                                     }
                                 }

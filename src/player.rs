@@ -54,6 +54,17 @@ impl Default for InternalState {
 }
 
 #[derive(Clone)]
+pub struct SavedPlayerState {
+    pub queue: Vec<Track>,
+    pub current_index: usize,
+    pub progress_ms: u64,
+    pub shuffle: bool,
+    pub autoplay: bool,
+    pub repeat_state: String,
+    pub volume_percent: u32,
+}
+
+#[derive(Clone)]
 pub struct LocalPlayer {
     session: Session,
     player: Arc<Player>,
@@ -472,6 +483,56 @@ impl LocalPlayer {
                 st.queue.insert(insert_at, track);
             }
         }
+    }
+
+    pub fn is_session_invalid(&self) -> bool {
+        self.session.is_invalid()
+    }
+
+    pub fn snapshot_state(&self) -> SavedPlayerState {
+        let mut st = self.state.lock().unwrap();
+        sync_elapsed(&mut st);
+        SavedPlayerState {
+            queue: st.queue.clone(),
+            current_index: st.current_index,
+            progress_ms: st.progress_ms,
+            shuffle: st.shuffle,
+            autoplay: st.autoplay,
+            repeat_state: st.repeat_state.clone(),
+            volume_percent: st.volume_percent,
+        }
+    }
+
+    pub fn restore_state(&self, saved: SavedPlayerState, auto_play: bool) -> Result<(), String> {
+        let uri_opt = saved.queue.get(saved.current_index).map(|t| t.uri.clone());
+        let dur_ms = saved
+            .queue
+            .get(saved.current_index)
+            .map(|t| t.duration_ms)
+            .unwrap_or(0);
+        let pos_ms = saved.progress_ms;
+        let vol = saved.volume_percent;
+
+        {
+            let mut st = self.state.lock().unwrap();
+            st.queue = saved.queue;
+            st.current_index = saved.current_index;
+            st.progress_ms = pos_ms;
+            st.last_tick = Instant::now();
+            st.shuffle = saved.shuffle;
+            st.autoplay = saved.autoplay;
+            st.repeat_state = saved.repeat_state;
+            st.is_playing = false;
+        }
+        self.set_volume(vol);
+
+        if let Some(uri_str) = uri_opt {
+            if let Ok(uri) = SpotifyUri::from_uri(&uri_str) {
+                self.dsp.set_track_timing(dur_ms, pos_ms);
+                self.player.load(uri, auto_play, pos_ms as u32);
+            }
+        }
+        Ok(())
     }
 
     pub fn get_queue(&self) -> (Option<Track>, Vec<Track>) {
